@@ -130,8 +130,14 @@ def decode_audio(data: bytes, assumed_rate: int):
     return x, rate
 
 
-def trim_silence(x: np.ndarray, rate: int, lead_ms: int = 25, tail_ms: int = 110, level: float = 0.012):
-    """Cut dead air at both ends so speech starts sooner and sentences join without long gaps."""
+def trim_silence(x: np.ndarray, rate: int, lead_ms: int = 50, tail_ms: int = 110, level: float = 0.012,
+                 fade_ms: int = 8):
+    """Cut dead air at both ends so speech starts sooner and sentences join without long gaps.
+
+    The cut keeps 50 ms before the first loud sample, because soft first sounds ("h", "f", "s")
+    start well below the loudness test, and each cut end fades in or out over 8 ms so it cannot
+    click. The fades only touch the quiet margin kept around the speech, never a sample loud
+    enough to pass the loudness test."""
     if x.size == 0:
         return x
     loud = np.flatnonzero(np.abs(x.astype(np.int32)) > int(32768 * level))
@@ -139,7 +145,17 @@ def trim_silence(x: np.ndarray, rate: int, lead_ms: int = 25, tail_ms: int = 110
         return x[:0]
     start = max(0, int(loud[0]) - rate * lead_ms // 1000)
     end = min(x.size, int(loud[-1]) + 1 + rate * tail_ms // 1000)
-    return x[start:end]
+    y = x[start:end]
+    n = min(rate * fade_ms // 1000, y.size // 2)
+    if n > 1 and (start > 0 or end < x.size):
+        y = y.astype(np.float32)
+        ramp = (0.5 - 0.5 * np.cos(np.pi * (np.arange(n, dtype=np.float32) + 0.5) / n)).astype(np.float32)
+        if start > 0:
+            y[:n] *= ramp
+        if end < x.size:
+            y[-n:] *= ramp[::-1]
+        y = np.round(y).astype(x.dtype)
+    return y
 
 
 def resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:
