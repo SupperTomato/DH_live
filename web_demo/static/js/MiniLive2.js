@@ -7,10 +7,22 @@ let CONFIG = {
     dataSrc: "assets/combined_data.json.gz",   // default character data
     // green-screen removal
     chromaKey: {
-        keyColor: { r: 0.0, g: 1.0, b: 0.0 },  // colour to remove (green)
-        similarity: 0.4,      // smaller values remove less
-        smoothness: 0.1,      // larger values give softer edges
-        spill: 0.5            // reduces green fringes on the character
+        // 'unmix': made for the pure green (0, 255, 0) that the character prep tool lays the
+        // person over. It works out how much of each edge pixel is person and how much is green,
+        // and takes the green away, so hair and edges keep their own colour with no green rim.
+        // 'classic': the original colour-distance removal (also ?key=classic).
+        style: 'unmix',
+        screenGreen: 0.92,    // unmix: how far green stands out above red and blue on the screen itself
+        edgeLow: 0.05,        // unmix: pixels with less person than this are fully see-through
+        edgeHigh: 0.95,       // unmix: pixels with more person than this are fully solid
+        // Where the video cuts the person off at its left or right side (wide shoulders, a long
+        // robe), fade them out over this share of the video's width instead of showing a hard
+        // straight edge in the middle of the room. 0 = off (also ?sidefade=0 to 0.2).
+        sideFade: 0.05,
+        keyColor: { r: 0.0, g: 1.0, b: 0.0 },  // classic: colour to remove (green)
+        similarity: 0.4,      // classic: smaller values remove less
+        smoothness: 0.1,      // classic: larger values give softer edges
+        spill: 0.5            // classic: reduces green fringes on the character
     }
 };
 // ==================================================
@@ -19,8 +31,13 @@ let CONFIG = {
 //   ?rvfc=0  time frames with the page timer instead of the video's own frame callbacks
 //   ?gpu=0   use the original frame path (a full CPU copy of every video frame)
 //   ?onepass=0  make the face engine's two input pictures in separate steps, as before
+//   ?key=classic  use the original green-screen removal
+//   ?bgblur=3  how soft the room behind the character looks (0 = sharp, up to 12)
+//   ?sidefade=0.05  soften a person cut off by the video's left or right side (0 = hard edge)
 const PAGE_PARAMS = new URLSearchParams(window.location.search);
 if (PAGE_PARAMS.get('fps') === '1') CONFIG.showFPS = true;
+if (PAGE_PARAMS.get('key') === 'classic') CONFIG.chromaKey.style = 'classic';
+if (PAGE_PARAMS.has('sidefade')) CONFIG.chromaKey.sideFade = pageNumber('sidefade', CONFIG.chromaKey.sideFade, 0, 0.2);
 const ALLOW_GPU_PATH = PAGE_PARAMS.get('gpu') !== '0';
 const ALLOW_FACE_PASS = PAGE_PARAMS.get('onepass') !== '0';
 const ALLOW_RVFC = PAGE_PARAMS.get('rvfc') !== '0' &&
@@ -519,6 +536,12 @@ function setupBackgroundVideo() {
             bgVideo.load();
         }
         bgVideo.style.display = 'block';
+        // ?bgblur=0..12: how soft the room looks, in screen pixels (the page's default is 3)
+        if (PAGE_PARAMS.has('bgblur')) {
+            const blur = pageNumber('bgblur', 3, 0, 12);
+            bgVideo.style.filter = blur > 0 ? `blur(${blur}px)` : 'none';
+            bgVideo.style.transform = blur > 0 ? `scale(${(1 + blur / 100).toFixed(3)})` : 'none';
+        }
         bgVideo.play().catch(e => console.log('Background video autoplay was blocked:', e.name));
     }
 }
@@ -572,8 +595,24 @@ function initChromaKeyGL() {
         uniform float u_similarity;
         uniform float u_smoothness;
         uniform float u_spill;
+        uniform int u_keyStyle;      // 1: unmix (pure green screen), 0: classic colour distance
+        uniform float u_screenGreen;
+        uniform vec2 u_edge;
+        uniform float u_sideFade;   // share of the width over which the left and right sides fade out
         uniform int u_mode;   // 0: the picture as shown, 1: the face area for the face engine
         out vec4 outColor;
+
+        // Two rings of nearby pixels (3 and about 7 pixels out) used to look around the outline.
+        const ivec2 EDGE_RING[16] = ivec2[16](
+            ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3),
+            ivec2(2, 2), ivec2(2, -2), ivec2(-2, 2), ivec2(-2, -2),
+            ivec2(7, 0), ivec2(-7, 0), ivec2(0, 7), ivec2(0, -7),
+            ivec2(5, 5), ivec2(5, -5), ivec2(-5, 5), ivec2(-5, -5));
+
+        // How much of a pixel is person (1) rather than green screen (0).
+        float coverOf(vec3 c) {
+            return clamp(1.0 - (c.g - max(c.r, c.b)) / u_screenGreen, 0.0, 1.0);
+        }
 
         void main() {
             // The face area matches what the original 2D canvas copy gave the face engine:
@@ -583,18 +622,78 @@ function initChromaKeyGL() {
                 return;
             }
             vec4 fg = texture(u_foreground, v_texCoord);
+            vec3 color;
+            float mask;
 
-            vec3 keyColor = u_keyColor;
+            if (u_keyStyle == 1) {
+                // The prep tool lays the person over pure green: pixel = a * person + (1 - a) * green.
+                // How far green stands out above red and blue gives the share a; taking the green
+                // share away leaves the person's own colour.
+                float own = coverOf(fg.rgb);
+                if (own <= 0.0) {
+                    mask = 0.0;   // plain screen: nothing to work out
+                    color = vec3(0.0);
+                } else if (own >= 1.0 && fg.g <= 0.5 * (fg.r + fg.b) + 2.0 / 255.0) {
+                    // Solid and not greenish (most skin, clothes and dark hair): the work below
+                    // would change this pixel by at most 2 steps, so skip the looking around.
+                    mask = 1.0;
+                    color = fg.rgb;
+                } else {
+                    // Near the outline the video's colour is smeared (it keeps colour at half size)
+                    // and green light from the screen tints skin and hair. So look around: how close
+                    // the screen is, and what colour the solid pixels just inside are.
+                    // texelFetch reads exact pixels and, unlike texture(), lets the graphics chip
+                    // skip this whole part for the pixels that took the shortcuts above.
+                    ivec2 size = textureSize(u_foreground, 0);
+                    ivec2 here = ivec2(v_texCoord * vec2(size));
+                    float nearest = own;
+                    vec3 inside = vec3(0.0);
+                    float insideWeight = 0.0;
+                    for (int i = 0; i < 16; i++) {
+                        vec3 n = texelFetch(u_foreground, clamp(here + EDGE_RING[i], ivec2(0), size - 1), 0).rgb;
+                        float c = coverOf(n);
+                        nearest = min(nearest, c);
+                        if (i < 8) {
+                            float w = smoothstep(0.97, 1.0, c);
+                            w *= w;
+                            vec3 f = clamp(vec3(n.r, min(n.g, max(n.r, n.b)), n.b) / max(c, 0.05), 0.0, 1.0);
+                            f.g = min(f.g, 0.5 * (f.r + f.b));
+                            inside += w * f;
+                            insideWeight += w;
+                        }
+                    }
+                    // Well inside the person green may only reach the higher of red and blue, which
+                    // keeps yellows such as blonde hair; near the screen only their average, which
+                    // takes away the green tint the screen throws on skin and hair edges.
+                    float inner = smoothstep(0.9, 1.0, nearest);
+                    float limit = mix(0.5 * (fg.r + fg.b), max(fg.r, fg.b), inner);
+                    float cover = clamp(1.0 - (fg.g - limit) / u_screenGreen, 0.0, 1.0);
+                    mask = smoothstep(u_edge.x, u_edge.y, cover);
+                    color = clamp(vec3(fg.r, min(fg.g, limit), fg.b) / max(cover, 0.05), 0.0, 1.0);
+                    // Part see-through edge pixels take the colour of the solid pixels just inside.
+                    float borrow = (1.0 - inner) * clamp(insideWeight / 3.0, 0.0, 1.0) * (1.0 - smoothstep(0.97, 1.0, cover));
+                    color = mix(color, clamp(inside / max(insideWeight, 1e-4), 0.0, 1.0), borrow);
+                }
+            } else {
+                vec3 keyColor = u_keyColor;
 
-            float diff = distance(fg.rgb, keyColor);
-            float mask = smoothstep(u_similarity, u_similarity + u_smoothness, diff);
+                float diff = distance(fg.rgb, keyColor);
+                mask = smoothstep(u_similarity, u_similarity + u_smoothness, diff);
 
-            float spill = max(0.0, fg.g - max(fg.r, fg.b)) * u_spill;
-            vec3 color = fg.rgb - spill * keyColor;
+                float spill = max(0.0, fg.g - max(fg.r, fg.b)) * u_spill;
+                color = fg.rgb - spill * keyColor;
 
-            float edgeMask = smoothstep(u_similarity * 0.5, u_similarity, diff);
-            color = mix(color, fg.rgb, edgeMask * 0.5);
+                float edgeMask = smoothstep(u_similarity * 0.5, u_similarity, diff);
+                color = mix(color, fg.rgb, edgeMask * 0.5);
+            }
 
+            // A person the video cuts off at its side fades out towards that side. Only the
+            // see-through amount changes: the colour stays, so the frame marker in the top-right
+            // corner (read from the red channel) still reads right, and the face engine's input
+            // (u_mode 1) is left alone.
+            if (u_mode == 0 && u_sideFade > 0.0) {
+                mask *= smoothstep(0.0, u_sideFade, min(v_texCoord.x, 1.0 - v_texCoord.x));
+            }
             outColor = vec4(color, mask);
             if (u_mode == 1 && mask < 0.5 / 255.0) {
                 outColor = vec4(0.0);
@@ -674,6 +773,11 @@ function updateChromaKeySettings() {
     g.uniform1f(g.getUniformLocation(chromaKeyProgram, 'u_similarity'), key.similarity);
     g.uniform1f(g.getUniformLocation(chromaKeyProgram, 'u_smoothness'), key.smoothness);
     g.uniform1f(g.getUniformLocation(chromaKeyProgram, 'u_spill'), key.spill);
+    g.uniform1i(g.getUniformLocation(chromaKeyProgram, 'u_keyStyle'), key.style === 'classic' ? 0 : 1);
+    g.uniform1f(g.getUniformLocation(chromaKeyProgram, 'u_screenGreen'), Math.min(1, Math.max(0.5, key.screenGreen || 0.92)));
+    const low = Math.min(0.9, Math.max(0, key.edgeLow ?? 0.05));
+    g.uniform2f(g.getUniformLocation(chromaKeyProgram, 'u_edge'), low, Math.min(1, Math.max(low + 0.05, key.edgeHigh ?? 0.95)));
+    g.uniform1f(g.getUniformLocation(chromaKeyProgram, 'u_sideFade'), Math.min(0.2, Math.max(0, key.sideFade ?? 0)));
 }
 
 function processChromaKey(foregroundSource) {
@@ -1222,7 +1326,8 @@ const markerTopDown = new Uint8Array(16);
 
 // Read the 2x2 frame-number marker (top-right corner) from the frame just drawn on the GPU.
 // readPixels returns rows bottom-up, so the two rows are swapped back into reading order.
-// The green-screen shader never changes the red channel, which is all the marker uses.
+// The marker uses only the red channel, and the green-screen shader keeps its black dark and
+// its white bright (no solid person pixels are near that corner for it to borrow colour from).
 function readFrameMarker(width, height) {
     chromaKeyGl.readPixels(width - 2, height - 2, 2, 2, chromaKeyGl.RGBA, chromaKeyGl.UNSIGNED_BYTE, markerRaw);
     markerTopDown.set(markerRaw.subarray(8, 16), 0);
@@ -1492,11 +1597,13 @@ function renderFrameGpu(now, roughFrame, mode) {
     if (onePassIndex >= 0) {
         ctx_video.clearRect(0, 0, width, height);
         ctx_video.drawImage(chromaKeyCanvas, 0, 0, width, height);
+        hideFrameMarker(width, true);
         pasteFace(onePassIndex);
     } else {
         const frameIndex = clampFrameIndex(videoProcessor.findRealFrame(roughFrame, readFrameMarker(width, height)));
         ctx_video.clearRect(0, 0, width, height);
         ctx_video.drawImage(chromaKeyCanvas, 0, 0, width, height);
+        hideFrameMarker(width, true);
         processDataSet(frameIndex);
         window.dhStats.waits = 3;
     }
@@ -1533,13 +1640,22 @@ function renderFrameLegacy(currentTime) {
     if (CONFIG.chromaKeyEnabled && chromaKeyGl) {
         const chromaKeyResult = processChromaKey(lockedFrameCanvas);
         ctx_video.drawImage(chromaKeyResult, 0, 0, canvas_video.width, canvas_video.height);
+        hideFrameMarker(canvas_video.width, true);
     } else {
         ctx_video.drawImage(lockedFrameCanvas, 0, 0, canvas_video.width, canvas_video.height);
+        hideFrameMarker(canvas_video.width, false);
     }
 
     processDataSet(currentFrameIndex);
     window.dhStats.waits = null;
     recordFrame(currentTime, performance.now() - start, 'cpu-copy');
+}
+
+// The video's top-right 2x2 pixels carry the frame number (see readFrameMarker). They are read
+// before this, so keep them off screen: clear them, or cover them with the pixels next to them.
+function hideFrameMarker(width, keyed) {
+    if (keyed) ctx_video.clearRect(width - 2, 0, 2, 2);
+    else ctx_video.drawImage(canvas_video, width - 4, 0, 2, 2, width - 2, 0, 2, 2);
 }
 
 function frameError(error) {

@@ -45,6 +45,15 @@ Browser (`web_demo/static/js/`)
   questions.
 - Reply audio is parsed directly instead of through `decodeAudioData`, which is slow on
   some phones.
+- Green-screen removal made for the pure green the character tool lays the person over: it
+  works out how much of each edge pixel is person and how much is screen and takes the
+  screen's share away. Near the outline it also removes the green tint the screen throws on
+  skin and hair and borrows colour from just inside, so there is no green or olive rim and
+  loose hair strands blend into the room. It costs about 2 ms per frame on an Intel UHD 630.
+- The room behind the character fills the whole window, slightly out of focus like a camera,
+  and the character stands on the bottom edge at full height. Where a character's video cuts
+  them off at the side (wide shoulders, a long robe), they fade out softly instead of ending in
+  a hard straight line.
 
 ## Quick start (Linux with systemd)
 
@@ -116,6 +125,9 @@ Add them to the address, for example `https://<address>:8888/?fps=1&silence=900`
 | `mouthjaw=1.6` | the same for how far the jaw opens (0.5 to 3) |
 | `mouthsmooth=0.2` | smoothing between 40 ms mouth steps (0 to 0.33) |
 | `mouthlead=40` | shows the mouth this many milliseconds before the sound (-300 to 300) |
+| `key=classic` | uses the original green-screen removal |
+| `bgblur=3` | how soft the room behind the character looks, in pixels (0 = sharp, up to 12) |
+| `sidefade=0.05` | how far a character cut off by the video's side fades out, as a share of its width (0 = hard edge, up to 0.2) |
 
 How the lips work: each sentence's whole mouth track is worked out as soon as its sound arrives
 (a few milliseconds), smoothed without delay, made livelier around the engine's closed-mouth

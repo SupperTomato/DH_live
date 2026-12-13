@@ -28,23 +28,35 @@
                 box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
             }
 
+            /* The room behind the character fills the whole window, slightly out of focus, as a
+               real camera shows it (?bgblur=0 turns the blur off). The small zoom hides the soft
+               rim the blur leaves at the window edges. */
             #background_video {
                 position: absolute;
                 top: 0;
                 left: 0;
                 width: 100%;
                 height: 100%;
-                object-fit: contain;
+                object-fit: cover;
+                filter: blur(3px);
+                transform: scale(1.03);
+                border: none;
+                box-shadow: none;
                 z-index: 0;
             }
 
+            /* The character always fills the window's height and stands on its bottom edge, as
+               in a video call: on wide screens the room shows at the sides; on tall phone screens
+               the sides are trimmed instead of the person shrinking into the middle. */
             #canvas_video {
                 position: absolute;
-                top: 0;
-                left: 0;
-                width: 100%;
+                bottom: 0;
+                left: 50%;
+                width: auto;
                 height: 100%;
-                object-fit: contain;
+                transform: translateX(-50%);
+                border: none;
+                box-shadow: none;
             }
 
             #canvas_gl {
