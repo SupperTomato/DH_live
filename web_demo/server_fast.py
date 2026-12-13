@@ -292,15 +292,16 @@ async def reply_stream(prompt: str, history, voice_index: int):
         async with limit:
             for attempt in (1, 2):
                 try:
-                    wav = await cv.speak(words, voice_index)
+                    # the second try uses the backup voice when one is set
+                    wav = await cv.speak(words, voice_index, fallback=attempt == 2)
                     return base64.b64encode(wav).decode("ascii")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    log.warning("voice failed (try %d) for %r: %s", attempt, words[:60], e)
                     if attempt == 2:
-                        log.warning("voice failed for %r: %s", words[:60], e)
                         return ""
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.1)
         return ""
 
     def submit(text: str):
@@ -310,18 +311,20 @@ async def reply_stream(prompt: str, history, voice_index: int):
 
     async def produce():
         chunker = Chunker()
+        models = [cv.s.llm_model] + ([cv.s.llm_fallback] if cv.s.llm_fallback else [])
         try:
-            async for piece in cv.chat_stream(messages):
-                marks.setdefault("first_token", time.perf_counter() - t0)
-                for sentence in chunker.feed(piece):
-                    submit(sentence)
-            rest = chunker.flush()
-            if rest:
-                submit(rest)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            log.warning("chat failed: %s", e)
+            for model in models:
+                try:
+                    async for piece in cv.chat_stream(messages, model):
+                        marks.setdefault("first_token", time.perf_counter() - t0)
+                        for sentence in chunker.feed(piece):
+                            submit(sentence)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.warning("chat with %s failed: %s", model, e)
+                if "first_token" in marks:
+                    break  # an answer (maybe cut short) is out; the backup model is not needed
             rest = chunker.flush()
             if rest:
                 submit(rest)
@@ -450,7 +453,9 @@ def main():
 
     logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     s = Settings()
-    log.info("chat %s, speech-to-text %s, voices %s", s.llm_model, s.stt_model, ", ".join(v[0] for v in s.voices))
+    log.info("chat %s (backup %s), speech-to-text %s, voices %s (backup %s)",
+             s.llm_model, s.llm_fallback or "none", s.stt_model, ", ".join(v[0] for v in s.voices),
+             s.tts_fallback[0] if s.tts_fallback else "none")
 
     servers = [_server(args.addr, args.port, args, args.cert, args.key)]
     if args.local_http_port:

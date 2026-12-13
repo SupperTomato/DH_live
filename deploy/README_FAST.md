@@ -114,10 +114,11 @@ service. `deploy/config.example.env` explains each one. The main ones:
 |---|---|
 | `DH_API_BASE` | base address of the OpenAI-compatible API, including `/v1` |
 | `DH_API_KEY_FILE` | a file holding only the API key (or `DH_API_KEY` for the key itself) |
-| `DH_LLM_MODEL` | chat model |
+| `DH_LLM_MODEL` | chat model (`DH_LLM_FALLBACK`: a backup model for when it fails) |
 | `DH_STT_MODEL` | speech-to-text model (`DH_STT_LANGUAGE` adds a language hint) |
 | `DH_TTS_MODEL` | voice model |
-| `DH_TTS_VOICES` | voices in the page's Voice menu: `Label\|voice` or `Label\|model\|voice`, comma separated |
+| `DH_TTS_VOICES` | voices in the page's Voice menu: `Label\|voice` or `Label\|model\|voice`, comma separated; a label with (male) or (female) is picked automatically for a fitting character |
+| `DH_TTS_FALLBACK` | a backup voice, same format, for when a voice request fails |
 | `DH_SYSTEM_PROMPT_FILE` | a text file with the avatar's personality |
 
 ## Your own character

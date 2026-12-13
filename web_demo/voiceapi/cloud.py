@@ -69,10 +69,13 @@ class Settings:
         self.base_url = env("DH_API_BASE", "http://127.0.0.1:8000/v1").rstrip("/")
         self.api_key = _read_key()
         self.llm_model = env("DH_LLM_MODEL", "gpt-4o-mini")
+        self.llm_fallback = env("DH_LLM_FALLBACK", "").strip()  # tried when the chat model fails
         self.stt_model = env("DH_STT_MODEL", "whisper-1")
         self.stt_language = env("DH_STT_LANGUAGE", "")
         self.tts_model = env("DH_TTS_MODEL", "tts-1")
         self.voices = parse_voices(env("DH_TTS_VOICES", "alloy"), self.tts_model)
+        fallback = env("DH_TTS_FALLBACK", "").strip()  # one voice, used when a voice fails
+        self.tts_fallback = parse_voices(fallback, self.tts_model)[0] if fallback else None
         self.tts_rate = int(env("DH_TTS_RATE", "24000"))  # rate of the raw PCM the voice API returns
         prompt_file = env("DH_SYSTEM_PROMPT_FILE", "")
         if prompt_file and os.path.isfile(os.path.expanduser(prompt_file)):
@@ -264,6 +267,11 @@ class Chunker:
 # ---------------------------------------------------------------- API client
 
 class CloudVoice:
+    # A stalled service should hand over to a backup quickly instead of freezing the avatar.
+    CHAT_TIMEOUT = httpx.Timeout(12.0, connect=3.0)    # longest wait between streamed pieces
+    STT_TIMEOUT = httpx.Timeout(20.0, connect=3.0)
+    TTS_TIMEOUT = httpx.Timeout(10.0, connect=3.0)
+
     def __init__(self, settings: Settings):
         self.s = settings
         headers = {"Authorization": f"Bearer {settings.api_key}"} if settings.api_key else {}
@@ -282,15 +290,15 @@ class CloudVoice:
         detail = (await r.aread())[:300].decode("utf-8", "replace")
         raise ApiError(f"{what} HTTP {r.status_code}: {detail}")
 
-    async def chat_stream(self, messages):
+    async def chat_stream(self, messages, model: str | None = None):
         body = {
-            "model": self.s.llm_model,
+            "model": model or self.s.llm_model,
             "messages": messages,
             "max_tokens": self.s.max_tokens,
             "temperature": self.s.temperature,
             "stream": True,
         }
-        async with self.http.stream("POST", "/chat/completions", json=body) as r:
+        async with self.http.stream("POST", "/chat/completions", json=body, timeout=self.CHAT_TIMEOUT) as r:
             if r.status_code != 200:
                 await self._fail("chat", r)
             async for line in r.aiter_lines():
@@ -314,7 +322,7 @@ class CloudVoice:
         if self.s.stt_language:
             data["language"] = self.s.stt_language
         files = {"file": ("speech.wav", wav_bytes(x, rate), "audio/wav")}
-        r = await self.http.post("/audio/transcriptions", data=data, files=files)
+        r = await self.http.post("/audio/transcriptions", data=data, files=files, timeout=self.STT_TIMEOUT)
         if r.status_code != 200:
             await self._fail("speech-to-text", r)
         try:
@@ -323,13 +331,17 @@ class CloudVoice:
             text = r.text
         return clean_transcript(text)
 
-    async def speak(self, text: str, voice_index: int = 0) -> bytes:
-        """16 kHz WAV of the text, trimmed of dead air, ready for the face engine."""
-        _label, model, voice = self.s.voices[voice_index % len(self.s.voices)]
+    async def speak(self, text: str, voice_index: int = 0, fallback: bool = False) -> bytes:
+        """16 kHz WAV of the text, trimmed of dead air, ready for the face engine.
+        With fallback=True it uses the backup voice (DH_TTS_FALLBACK) when there is one."""
+        entry = self.s.voices[voice_index % len(self.s.voices)]
+        if fallback and self.s.tts_fallback:
+            entry = self.s.tts_fallback
+        _label, model, voice = entry
         body = {"model": model, "input": text, "response_format": "pcm"}
         if voice:
             body["voice"] = voice
-        r = await self.http.post("/audio/speech", json=body)
+        r = await self.http.post("/audio/speech", json=body, timeout=self.TTS_TIMEOUT)
         if r.status_code != 200:
             await self._fail("voice", r)
         rate = re.search(r"rate=(\d+)", r.headers.get("content-type", ""))

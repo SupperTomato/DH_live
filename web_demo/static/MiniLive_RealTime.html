@@ -145,10 +145,10 @@
     <body>
         <div id="dropdownContainer">
             <select id="characterDropdown" aria-label="Character">
-                <option value="assets">Male 1</option>
-                <option value="assets2">Female 1</option>
-                <option value="assets3">Male 2</option>
-                <option value="assets5">Female 2</option>
+                <option value="assets" data-gender="male">Male 1</option>
+                <option value="assets2" data-gender="female">Female 1</option>
+                <option value="assets3" data-gender="male">Male 2</option>
+                <option value="assets5" data-gender="female">Female 2</option>
             </select>
         </div>
         <div id="voiceDropdownContainer">
@@ -157,20 +157,49 @@
             </select>
         </div>
         <script>
-            // Show the voices the server offers (their names come from the server settings).
-            fetch('/api/config').then((r) => (r.ok ? r.json() : null)).then((cfg) => {
-                if (!cfg || !Array.isArray(cfg.voices) || cfg.voices.length === 0) return;
-                const dropdown = document.getElementById('voiceDropdown');
-                const current = dropdown.value;
-                dropdown.textContent = '';
-                cfg.voices.forEach((label, index) => {
-                    const option = document.createElement('option');
-                    option.value = String(index);
-                    option.textContent = String(label);
-                    dropdown.appendChild(option);
+            // The voices come from the server settings. Until someone picks a voice by hand, the
+            // page picks one that fits the character: the first voice whose label says (male) or
+            // (female), matching the character's data-gender.
+            (function () {
+                const characters = document.getElementById('characterDropdown');
+                const voices = document.getElementById('voiceDropdown');
+                let pickedByHand = false;
+                const genderOf = (text) => {
+                    const t = String(text || '').toLowerCase();
+                    if (/\bfemale\b|\bwoman\b/.test(t)) return 'female';
+                    if (/\bmale\b|\bman\b/.test(t)) return 'male';
+                    return '';
+                };
+                function fitVoice() {
+                    if (pickedByHand) return;
+                    const option = characters.options[characters.selectedIndex];
+                    const want = option ? (option.dataset.gender || genderOf(option.textContent)) : '';
+                    if (!want) return;
+                    for (const v of voices.options) {
+                        if (genderOf(v.textContent) === want) {
+                            voices.value = v.value;
+                            return;
+                        }
+                    }
+                }
+                voices.addEventListener('change', (event) => {
+                    if (event.isTrusted) pickedByHand = true;
                 });
-                if (Number(current) < cfg.voices.length) dropdown.value = current;
-            }).catch(() => {});
+                characters.addEventListener('change', fitVoice);
+                fetch('/api/config').then((r) => (r.ok ? r.json() : null)).then((cfg) => {
+                    if (!cfg || !Array.isArray(cfg.voices) || cfg.voices.length === 0) return;
+                    const current = voices.value;
+                    voices.textContent = '';
+                    cfg.voices.forEach((label, index) => {
+                        const option = document.createElement('option');
+                        option.value = String(index);
+                        option.textContent = String(label);
+                        voices.appendChild(option);
+                    });
+                    if (pickedByHand && Number(current) < cfg.voices.length) voices.value = current;
+                    fitVoice();
+                }).catch(() => {});
+            })();
         </script>
 
         <figure style="overflow:visible;" id="loadingSpinner">
