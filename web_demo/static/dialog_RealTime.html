@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI聊天</title>
+    <title>Chat</title>
     <link href="css/material-icons.css" rel="stylesheet">
     <style>
         body {
@@ -13,6 +13,7 @@
             display: flex;
             flex-direction: column;
             height: 100vh;
+            height: 100dvh;
         }
 
         .top-area {
@@ -45,11 +46,17 @@
             justify-content: flex-end;
         }
 
+        .message.notice {
+            justify-content: center;
+        }
+
         .message-content {
             max-width: 70%;
             padding: 10px 15px;
             border-radius: 15px;
             position: relative;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
         }
 
         .message.ai .message-content {
@@ -60,6 +67,19 @@
         .message.user .message-content {
             background-color: #007bff;
             color: #fff;
+        }
+
+        /* words heard so far, before the turn is finished */
+        .message.user .message-content.preview {
+            opacity: 0.6;
+            font-style: italic;
+        }
+
+        .message.notice .message-content {
+            background-color: rgba(255, 243, 205, 0.95);
+            color: #664d03;
+            font-size: 14px;
+            padding: 6px 12px;
         }
 
         .input-container {
@@ -103,14 +123,18 @@
             color: #0056b3;
         }
 
+        .send-button[data-mode="stop"] {
+            color: #c0392b;
+        }
+
         .voice-input-area {
             user-select: none;
-            -webkit-user-select: none;     /* 兼容Safari和旧版浏览器 */
-            -webkit-touch-callout: none;   /* 禁用iOS长按菜单 */
-
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
             display: flex;
             align-items: center;
             justify-content: center;
+            gap: 8px;
             background-color: #f0f0f0;
             border-radius: 25px;
             padding: 10px;
@@ -118,34 +142,70 @@
             box-sizing: border-box;
             width: 100%;
             cursor: pointer;
+            transition: background-color 0.2s ease;
         }
 
         .voice-input-area span {
             font-size: 16px;
             color: #007bff;
         }
+
+        /* a small dot that shows what the avatar is doing */
+        .voice-input-area::before {
+            content: '';
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background-color: #b0b0b0;
+            flex: none;
+        }
+
+        .voice-input-area[data-state="listening"] { background-color: #e7f6ec; }
+        .voice-input-area[data-state="listening"]::before { background-color: #2e9d55; }
+        .voice-input-area[data-state="listening"] span { color: #1e7a40; }
+
+        .voice-input-area[data-state="recording"] { background-color: #d4f0de; }
+        .voice-input-area[data-state="recording"]::before {
+            background-color: #1f8f47;
+            animation: pulse 0.8s ease-in-out infinite;
+        }
+        .voice-input-area[data-state="recording"] span { color: #17693a; }
+
+        .voice-input-area[data-state="thinking"] { background-color: #fff4d6; }
+        .voice-input-area[data-state="thinking"]::before {
+            background-color: #d99a00;
+            animation: pulse 1.2s ease-in-out infinite;
+        }
+        .voice-input-area[data-state="thinking"] span { color: #8a6100; }
+
+        .voice-input-area[data-state="speaking"] { background-color: #e3efff; }
+        .voice-input-area[data-state="speaking"]::before { background-color: #007bff; }
+
+        @keyframes pulse {
+            0%, 100% { transform: scale(1); opacity: 1; }
+            50% { transform: scale(1.5); opacity: 0.6; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .voice-input-area::before { animation: none !important; }
+        }
     </style>
 </head>
 <body>
-    <!-- 上半区域 -->
     <div class="top-area"></div>
 
-    <!-- 聊天容器 -->
-    <div class="chat-container" id="chat-container">
-        <!-- 聊天记录将显示在这里 -->
-    </div>
+    <div class="chat-container" id="chat-container" aria-live="polite"></div>
 
-    <!-- 输入区域 -->
     <div class="input-container">
         <div class="input-area" id="input-area">
-            <button class="input-toggle" id="toggle-button">
+            <button class="input-toggle" id="toggle-button" title="Switch between talking and typing">
                 <i class="material-icons">keyboard</i>
             </button>
-            <div class="voice-input-area" id="voice-input-area">
-                <span>点击开始对话</span>
+            <div class="voice-input-area" id="voice-input-area" role="button" tabindex="0" data-state="idle">
+                <span>Tap to start talking</span>
             </div>
-            <input type="text" id="text-input" placeholder="发送消息" style="display: none;">
-            <button class="send-button" id="send-button" style="display: none;">
+            <input type="text" id="text-input" placeholder="Type a message" autocomplete="off" style="display: none;">
+            <button class="send-button" id="send-button" title="Send" style="display: none;">
                 <i class="material-icons">send</i>
             </button>
         </div>

@@ -7,6 +7,8 @@
 
 [Chinese](README.md) | [English](README_en.md)
 
+**This branch (optimized)**: a faster realtime web demo; speech-to-text, chat and voice come from one OpenAI-compatible API, so the server needs no graphics card. See [deploy/README_FAST.md](deploy/README_FAST.md).
+
 Online Application: [matesx.com](matesx.com)
 </div>
 

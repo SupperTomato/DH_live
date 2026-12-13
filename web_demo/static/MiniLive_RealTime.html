@@ -5,6 +5,10 @@
         <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
         <meta name="viewport" content="width=device-width, height=device-height, user-scalable=0"/>
         <link rel="icon" href="common/favicon.ico" type="image/x-icon">
+        <!-- Start the big downloads right away, while the scripts below are still loading. -->
+        <link rel="preload" href="DHLiveMini.wasm" as="fetch" crossorigin>
+        <link rel="preload" href="assets/combined_data.json.gz" as="fetch" crossorigin>
+        <link rel="preload" href="common/bs_texture_halfFace.png" as="image">
         <title>MiniLive</title>
         <style>
             body {
@@ -13,9 +17,10 @@
                 align-items: center;
                 justify-content: center;
                 height: 100vh;
+                height: 100dvh;
                 margin: 0;
                 background-color: #f0f0f0;
-                overflow: hidden; /* 防止滚动条出现 */
+                overflow: hidden; /* no scroll bars */
             }
 
             video, canvas {
@@ -68,7 +73,7 @@
                 z-index: 5; /* Ensure iframe is above other elements */
             }
 
-            /* 居中显示"请点击开始" */
+            /* centred loading text */
             #startMessage {
                 position: absolute;
                 top: 60%;
@@ -129,9 +134,9 @@
             }
             #canvasEl {
                 position: absolute;
-                left: -9999px;  /* 移出可视区域 */
+                left: -9999px;  /* off screen */
                 top: -9999px;
-                /* 保持canvas正常尺寸 */
+                /* keep the canvas at its normal size */
                 width: 300px;
                 height: 150px;
             }
@@ -139,20 +144,34 @@
     </head>
     <body>
         <div id="dropdownContainer">
-            <select id="characterDropdown">
-                <option value="assets">男性一</option>
-                <option value="assets2">女性一</option>
+            <select id="characterDropdown" aria-label="Character">
+                <option value="assets">Male 1</option>
+                <option value="assets2">Female 1</option>
+                <option value="assets3">Male 2</option>
+                <option value="assets5">Female 2</option>
             </select>
         </div>
         <div id="voiceDropdownContainer">
-            <select id="voiceDropdown">
-                <option value=0>温柔女</option>
-                <option value=1>温柔男</option>
-                <option value=2>甜美女</option>
-                <option value=3>青年女</option>
-                <option value=4>磁性男</option>
+            <select id="voiceDropdown" aria-label="Voice">
+                <option value="0">Voice 1</option>
             </select>
         </div>
+        <script>
+            // Show the voices the server offers (their names come from the server settings).
+            fetch('/api/config').then((r) => (r.ok ? r.json() : null)).then((cfg) => {
+                if (!cfg || !Array.isArray(cfg.voices) || cfg.voices.length === 0) return;
+                const dropdown = document.getElementById('voiceDropdown');
+                const current = dropdown.value;
+                dropdown.textContent = '';
+                cfg.voices.forEach((label, index) => {
+                    const option = document.createElement('option');
+                    option.value = String(index);
+                    option.textContent = String(label);
+                    dropdown.appendChild(option);
+                });
+                if (Number(current) < cfg.voices.length) dropdown.value = current;
+            }).catch(() => {});
+        </script>
 
         <figure style="overflow:visible;" id="loadingSpinner">
             <strong>MatesX: loading...</strong>
@@ -164,8 +183,8 @@
         <canvas id="canvas_video"></canvas>
         <canvas id="canvas_gl" width="184" height="184"></canvas>
         <div id="screen"></div>
-        <iframe id="screen2" src="dialog_RealTime.html" frameborder="0" style="display: none;"></iframe>
-        <div id="startMessage">加载中</div>
+        <iframe id="screen2" src="dialog_RealTime.html" frameborder="0" style="display: none;" allow="microphone; autoplay"></iframe>
+        <div id="startMessage">Loading…</div>
         <script src="js/pako.min.js"></script>
         <script src="js/DHLiveMini.js"></script>
         <script src="js/MiniMateLoader.js"></script>

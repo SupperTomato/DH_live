@@ -9,6 +9,10 @@
 
 [中文版](README.md) | [English](README_en.md)
 
+**本分支（optimized）**：更快的实时网页对话，语音识别、大模型和语音合成都走一个 OpenAI 兼容接口，服务器无需显卡。见 [deploy/README_FAST.md](deploy/README_FAST.md)。
+
+**This branch (optimized)**: a faster realtime web demo; speech-to-text, chat and voice come from one OpenAI-compatible API, so the server needs no graphics card. See [deploy/README_FAST.md](deploy/README_FAST.md).
+
 在线应用：[matesx.com](matesx.com)
 </div>
 

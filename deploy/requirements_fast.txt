@@ -1,0 +1,7 @@
+# Packages for web_demo/server_fast.py (the fast realtime server). No torch, no local models.
+# Tested with Python 3.11, fastapi 0.168, uvicorn 0.56, httpx 0.29, numpy 2.4.
+fastapi>=0.110
+uvicorn[standard]>=0.29   # adds uvloop, httptools and websockets for faster sockets
+httpx>=0.27
+numpy>=1.24
+soxr>=0.3                 # high-quality, fast resampling of the voice audio (optional)

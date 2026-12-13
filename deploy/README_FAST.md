@@ -1,0 +1,139 @@
+# Fast realtime web demo
+
+This branch adds a lighter, faster way to run the realtime web demo. Speech-to-text, the chat
+model and the voice all come from one OpenAI-compatible API, so the machine that runs it needs
+no graphics card and no local models. It only serves the web page; the visitor's browser draws
+the face with WebAssembly and WebGL. A small mini PC is plenty.
+
+## What is different from the upstream demo
+
+Server (`web_demo/server_fast.py`, `web_demo/voiceapi/cloud.py`)
+- Fully asynchronous: a slow reply never holds up other requests.
+- Replies are cut into sentences while the chat model is still writing. The first piece is
+  short so the face starts talking sooner; up to three sentences are voiced at once and
+  played in order, with no fixed waits.
+- Early speech-to-text: when you pause briefly, the server already transcribes what you said,
+  so the text is usually ready the moment your turn ends.
+- Silence is trimmed from each voice clip and the audio is resampled to the 16 kHz the face
+  engine wants.
+- The page remembers the conversation and sends recent turns with each question.
+- The 4.6 MB WebAssembly file and the scripts are sent gzip-compressed and revalidated, so
+  reloads are instant and updates still show up.
+- HTTPS with a local certificate authority (browsers only allow the microphone on HTTPS),
+  plus optional plain HTTP on 127.0.0.1 only. Runs on uvloop when it is installed.
+
+Browser (`web_demo/static/js/`)
+- Each video frame goes to the graphics chip once. Upstream copied every frame through two
+  canvases and read it back from the graphics chip, which is slow on phones and small PCs.
+- `requestVideoFrameCallback` gives the exact video frame, so the mouth stays in step with
+  the body. If a browser lacks it or it misbehaves, the page falls back to a timer, and after
+  repeated errors to the original CPU path.
+- Fixed a lip-sync slip where the video loops back on itself (forward, then backward).
+- Per-frame matrices and shader settings are cached instead of rebuilt 25 times a second.
+- The character video and face data start downloading while the face engine is still
+  loading, and the page preloads the engine, so start-up is shorter.
+- Switching characters during start-up no longer breaks the page, and a failed switch goes
+  back to the previous character.
+- The microphone is read in an AudioWorklet at 16 kHz (the old ScriptProcessor is gone),
+  with pause detection, an optional barge-in (talk over the avatar to stop it) and typed
+  questions.
+- Reply audio is parsed directly instead of through `decodeAudioData`, which is slow on
+  some phones.
+
+## Quick start (Linux with systemd)
+
+```bash
+git clone -b optimized <this repository's URL> DH_live
+cd DH_live
+deploy/install.sh
+nano ~/.config/dh-live/config.env      # API address, key file, models and voices
+systemctl --user restart dh-live
+```
+
+`install.sh` makes a Python environment with the few packages in `requirements_fast.txt`,
+copies `config.example.env` to `~/.config/dh-live/config.env`, makes an HTTPS certificate for
+this machine's addresses, and installs a user service called `dh-live` that keeps the server
+running. To start it at boot without anyone logging in, run once:
+`sudo loginctl enable-linger $USER`. If a firewall is on, open the port (8888) for your home
+network only.
+
+Open `https://<this machine's address>:8888/` on a phone or laptop on the same network, tap
+the bar at the bottom and talk.
+
+Useful commands:
+
+```bash
+systemctl --user status dh-live        # is it running?
+journalctl --user -u dh-live -f        # live log, with timings for every turn
+systemctl --user restart dh-live       # after changing settings or updating the code
+```
+
+Without systemd, run it by hand from the repository root:
+`python web_demo/server_fast.py --port 8888 --cert server.crt --key server.key`
+(with the settings exported as environment variables).
+
+## Trusting the certificate
+
+The certificate comes from your own small certificate authority (CA), so a device warns about
+it until it trusts that CA. Either tap through the warning once (the microphone still works,
+but some browsers ask again each visit), or install the CA once per device:
+
+- Open `https://<address>:8888/ca.crt` and download the file. Check that its SHA-256
+  fingerprint matches the one `make_cert.sh` printed.
+- iPhone and iPad: open the downloaded profile in Settings, install it, then switch it on in
+  Settings > General > About > Certificate Trust Settings.
+- Android: Settings > Security > Encryption & credentials > Install a certificate >
+  CA certificate (the menu names differ a little between phones).
+- Windows: open the file > Install Certificate > Current User > place it in "Trusted Root
+  Certification Authorities".
+- macOS: open the file in Keychain Access, then set it to "Always Trust".
+
+The server certificate lasts 820 days. Run `deploy/make_cert.sh ~/.config/dh-live/tls <your
+addresses>` again before then (or when the machine gets a new address) and restart the
+service; devices keep trusting the same CA.
+
+## Page options
+
+Add them to the address, for example `https://<address>:8888/?fps=1&silence=900`.
+
+| Option | What it does |
+|---|---|
+| `fps=1` | shows frames per second, the work time per frame and the drawing mode |
+| `silence=700` | quiet time in milliseconds that ends your turn (300 to 3000) |
+| `early=0` | switches off early speech-to-text during short pauses |
+| `bargein=1` | lets you interrupt the avatar by talking (use headphones) |
+| `rvfc=0` | uses a timer instead of `requestVideoFrameCallback` |
+| `gpu=0` | uses the original CPU drawing path |
+
+## Settings
+
+All settings are environment variables, read from `~/.config/dh-live/config.env` by the
+service. `deploy/config.example.env` explains each one. The main ones:
+
+| Variable | Meaning |
+|---|---|
+| `DH_API_BASE` | base address of the OpenAI-compatible API, including `/v1` |
+| `DH_API_KEY_FILE` | a file holding only the API key (or `DH_API_KEY` for the key itself) |
+| `DH_LLM_MODEL` | chat model |
+| `DH_STT_MODEL` | speech-to-text model (`DH_STT_LANGUAGE` adds a language hint) |
+| `DH_TTS_MODEL` | voice model |
+| `DH_TTS_VOICES` | voices in the page's Voice menu: `Label\|voice` or `Label\|model\|voice`, comma separated |
+| `DH_SYSTEM_PROMPT_FILE` | a text file with the avatar's personality |
+
+## Your own character
+
+1. Record a short video of the person (the upstream README explains what works best), then
+   prepare it on a computer with the full upstream environment (`requirements.txt`; a CPU
+   build of PyTorch is enough):
+   ```bash
+   python data_preparation_mini.py video_data/me/video.mp4 video_data/me --matting
+   python data_preparation_web.py video_data/me
+   ```
+2. Copy the result, `video_data/me/assets`, to a new folder such as
+   `web_demo/static/assets6` on the server.
+3. Add it to the Character menu in `web_demo/static/MiniLive_RealTime.html`:
+   `<option value="assets6">Me</option>`
+4. Reload the page.
+
+The MatesX logo stays on the video unless you get an authorization from matesx.com; see the
+upstream README.

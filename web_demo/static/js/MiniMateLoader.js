@@ -10,6 +10,8 @@ async function init()
                 spinner.style.display = 'none';
                 screen.style.display = 'block';
             }
+            // Start the character video and data downloads while the face engine loads.
+            if (typeof prefetchVideo === 'function') prefetchVideo();
             const instance = await qtLoad({
                     qt: {
                         onLoaded: () => showUi(),

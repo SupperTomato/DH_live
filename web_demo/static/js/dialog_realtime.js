@@ -1,432 +1,652 @@
-let server_url = "http://localhost:8888/eb_stream"
-let websocket_url = "ws://localhost:8888/asr?samplerate=16000"
-let ws = null;   // ASR使用websocket双向流式连接
-let isVoiceMode = true;                 // 默认使用语音模式
+// DH_live fast dialog: hands-free voice chat with streamed, lip-synced replies.
+//
+// Tap once to switch the microphone on. The face engine's voice detector (in the parent page's
+// WebAssembly module) decides when someone talks; their speech streams to /asr, which answers
+// with text when they stop. The text goes to /eb_stream, which answers with one JSON line per
+// sentence ({text, audio, endpoint}). Each sentence plays as soon as the previous one ends, the
+// face moves its lips to it, and then the page listens again.
+//
+// Page options (add to the address, for example ?silence=900):
+//   silence=700   quiet time in ms that ends your turn (300 to 3000)
+//   early=0       switch off early speech-to-text during short pauses
+//   bargein=1     let you interrupt the avatar by talking (use headphones)
+'use strict';
 
-// 录音阶段
-let asr_audio_recorder = new PCMAudioRecorder();
-let isRecording = false;     // 标记当前录音是否向ws传输
-let asr_input_text = "";     // 从ws接收到的ASR识别后的文本
-let isNewASR = true;          // 开启新一轮的ASR,ASR返回文本要重新单独显示
-let last_voice_time = null;   // 上一次检测到人声的时间
-let last_3_voice_samples = [];
-const VAD_SILENCE_DURATION = 800;  // 800ms不说话判定为讲话结束
+function readParam(name, fallback) {
+    const places = [window.location];
+    try { places.push(window.parent.location); } catch (e) { /* not same-origin */ }
+    for (const place of places) {
+        const value = new URLSearchParams(place.search).get(name);
+        if (value !== null && value !== '') return value;
+    }
+    return fallback;
+}
 
-// SSE 阶段（申请流式传输LLM+TTS的阶段）
-let sse_startpoint = true;                // SSE传输开始标志
-let sse_endpoint = false;                 // SSE传输结束标志
-let sse_controller = null;                // SSE网络中断控制器，可用于打断传输
-let sse_data_buffer = "";                 // SSE网络传输数据缓存区，用于存储不完整的 JSON 块
+const CHUNK_MS = 64;                       // the recorder hands over 1024 samples at 16 kHz
+const SILENCE_MS = Math.min(3000, Math.max(300, parseInt(readParam('silence', '700'), 10) || 700));
+const PAUSE_MS = Math.min(320, SILENCE_MS - 192);
+const EARLY_STT = readParam('early', '1') !== '0';
+const BARGE_IN = readParam('bargein', '0') === '1';
+const SPEECH_SCORE = 0.5;
+const BARGE_SCORE = 0.7;
+const BARGE_CHUNKS = 3;
+const MIN_VOICED_CHUNKS = 3;               // shorter sounds (a click, a cough) are ignored
+const MAX_TURN_MS = 30000;
+const HISTORY_SEND = 12;
+const HISTORY_KEEP = 40;
+const MAX_BUBBLES = 60;
 
-// 播放音频阶段
-let isPlaying = false; // 标记是否正在播放音频
-let audioQueue = []; // 存储待播放的音频数据
-let audioContext; // 定义在全局以便在用户交互后创建或恢复
-
+const server_url = new URL('/eb_stream', window.location.href).href;
+const websocket_url = (window.location.protocol === 'https:' ? 'wss://' : 'ws://') +
+    window.location.host + '/asr?samplerate=16000';
 
 const toggleButton = document.getElementById('toggle-button');
-const inputArea = document.getElementById('input-area');
 const chatContainer = document.getElementById('chat-container');
 const sendButton = document.getElementById('send-button');
 const textInput = document.getElementById('text-input');
 const voiceInputArea = document.getElementById('voice-input-area');
-const voiceInputText = voiceInputArea.querySelector('span'); // 获取显示文字的 span 元素
+const voiceInputText = voiceInputArea.querySelector('span');
 
-document.addEventListener('DOMContentLoaded', function() {
-  if (!window.isSecureContext) {
-    alert('本项目使用了 WebCodecs API，该 API 仅在安全上下文（HTTPS 或 localhost）中可用。因此，在部署或测试时，请确保您的网页在 HTTPS 环境下运行，或者使用 localhost 进行本地测试。');
-  }
-});
+const STATUS = {
+    idle: 'Tap to start talking',
+    listening: 'Listening… (tap to pause)',
+    recording: 'Hearing you…',
+    thinking: 'Thinking…',
+    speaking: BARGE_IN ? 'Speaking… (talk or tap to interrupt)' : 'Speaking… (tap to interrupt)',
+};
 
-// 初始设置为语音模式
+let state = 'idle';            // idle | listening | recording | thinking | speaking
+let isVoiceMode = true;
+let micOn = false;
+const recorder = new PCMAudioRecorder();
+
+// speech-to-text socket
+let ws = null;
+const outbox = [];
+let awaitingTranscript = false;
+let pendingTranscript = '';
+
+// the current turn
+let recent = [];               // the last few quiet chunks, sent first so no syllable is lost
+let voicedChunks = 0;
+let silentMs = 0;
+let turnMs = 0;
+let paused = false;
+let bargeRun = 0;
+let vadPtr = 0;
+
+// replies
+const history = [];
+let turn = 0;                  // grows with every reply; events from older replies are ignored
+let replyAbort = null;
+let replyText = '';
+let replyDone = true;
+let playCtx = null;
+let playing = false;
+let currentSource = null;
+const playQueue = [];
+
+let userBubble = null;
+let aiBubble = null;
+
+// ---------------------------------------------------------------- user interface
+
+function setState(next) {
+    state = next;
+    voiceInputText.textContent = STATUS[next];
+    voiceInputArea.dataset.state = next;
+}
+
+function setSendIcon(name) {
+    sendButton.dataset.mode = name;
+    sendButton.querySelector('i').textContent = name;
+}
+
 function setVoiceMode() {
     isVoiceMode = true;
-    toggleButton.innerHTML = '<i class="material-icons">keyboard</i>';
+    toggleButton.querySelector('i').textContent = 'keyboard';
     textInput.style.display = 'none';
     sendButton.style.display = 'none';
     voiceInputArea.style.display = 'flex';
-    voiceInputText.textContent = '点击重新开始对话'; // 恢复文字
+    if (!micOn && state === 'listening') setState('idle');
+    voiceInputText.textContent = STATUS[state];
 }
 
-// 初始设置为文字模式
 function setTextMode() {
     isVoiceMode = false;
-    toggleButton.innerHTML = '<i class="material-icons">mic</i>';
+    toggleButton.querySelector('i').textContent = 'mic';
     textInput.style.display = 'block';
     sendButton.style.display = 'block';
     voiceInputArea.style.display = 'none';
+    if (micOn) {
+        if (state === 'recording') wsSend('reset');
+        stopMic();
+        if (state === 'listening' || state === 'recording') setState('idle');
+    }
+    textInput.focus();
 }
 
-// 切换输入模式
-toggleButton.addEventListener('click', () => {
-    console.log("toggleButton", isVoiceMode)
-    if (isVoiceMode) {
-        setTextMode();
-    } else {
-        setVoiceMode();
-    }
-});
-
-async function running_audio_recorder() {
-    await asr_audio_recorder.connect(async (pcmData) => {
-            last_3_voice_samples.push(pcmData);
-            if (last_3_voice_samples.length > 3) {
-                last_3_voice_samples = last_3_voice_samples.slice(-3);
-            }
-            console.log('recording and send audio', pcmData.length, ws.readyState);
-
-            // PCM数据处理,只取前 512 个 int16 数据
-            const uint8Data = new Uint8Array(pcmData.buffer, 0, 512 * 2);
-            const arrayBufferPtr = parent.Module._malloc(uint8Data.byteLength);
-            parent.Module.HEAPU8.set(uint8Data, arrayBufferPtr);
-
-            // VAD检测,speech_score(0-1)代表检测到人声的置信度
-            const speech_score = parent.Module._getAudioVad(arrayBufferPtr, uint8Data.byteLength);
-            parent.Module._free(arrayBufferPtr); // 确保内存释放
-
-            // console.log('VAD Result:', speech_score);
-            let current_time = Date.now();
-            if (speech_score > 0.5)
-            {
-                if (!ws || ws.readyState !== WebSocket.OPEN)
-                {
-                    await asr_realtime_ws();
-                }
-                if (!isRecording)
-                {
-                    isRecording = true;
-                    // 先发送两个历史语音，保证ASR不会遗漏首字符
-                    if (last_3_voice_samples && last_3_voice_samples.length >= 2) {
-                        ws.send(last_3_voice_samples[0]);
-                        ws.send(last_3_voice_samples[1]);
-                    }
-                }
-                ws.send(pcmData.buffer);
-                last_voice_time = current_time;
-            }
-            else
-            {
-                if (isRecording)
-                {
-                    if (last_voice_time && (current_time - last_voice_time) > VAD_SILENCE_DURATION)
-                    {
-                        isRecording = false;
-                        last_voice_time = null;
-                        console.log("vad");
-                        ws.send('vad');
-                        await asr_audio_recorder.stop();
-                    }
-                    else
-                    {
-                        ws.send(pcmData.buffer);
-                    }
-                }
-            }
-        });
+function addBubble(kind) {
+    const message = document.createElement('div');
+    message.className = 'message ' + kind;
+    const content = document.createElement('div');
+    content.className = 'message-content';
+    message.appendChild(content);
+    chatContainer.appendChild(message);
+    while (chatContainer.children.length > MAX_BUBBLES) chatContainer.firstElementChild.remove();
+    return content;
 }
 
-async function start_new_round() {
-    isRecording = false;
-    isNewASR = true;
-    asr_input_text = "";
-
-    if (isVoiceMode)
-    {
-        if (!ws)
-        {
-            await asr_realtime_ws();
-        }
-        await running_audio_recorder();
-    }
-}
-
-async function asr_realtime_ws() {
-    try {
-        if (ws && ws.readyState !== WebSocket.CLOSED) {
-            ws.close();
-        }
-        ws = new WebSocket(websocket_url);
-        // Create a promise that resolves when the connection is open
-        const connectionPromise = new Promise((resolve, reject) => {
-            ws.onopen = () => {
-                console.log('WebSocket connected');
-                resolve();
-            };
-
-            ws.onerror = (error) => {
-                console.error('WebSocket error:', error);
-                reject(error);
-            };
-        });
-        ws.onmessage = (event) => {
-            const data = JSON.parse(event.data);
-            console.log('Received data:', data);
-            if (data.idx == -1) {
-                console.log('asr round finished: ', asr_input_text);
-                // ws.close();
-                sendTextMessage(asr_input_text);
-            }
-            else {
-                let text = data.text;
-                let is_end = data.finished;
-                console.log("addMessage: ", text, is_end, isNewASR);
-                {
-                    asr_input_text = text;
-                    addMessage(text, true, isNewASR, true);
-                    isNewASR = false;
-                }
-            }
-        }
-        ws.onclose = (event) => {
-            console.log('WebSocket closed');
-            ws = null;
-        };
-
-        await connectionPromise;
-        console.log('ws connected and ready');
-
-    } catch (error) {
-        console.error('Error:', error);
-        ws = null; // Ensure ws is set to null on error
-        throw error;
-    }
-}
-
-// 语音输入逻辑
-voiceInputArea.addEventListener('click', async (event) => {
-    event.preventDefault(); // 阻止默认行为
-    console.log("voiceInputArea click")
-    await user_abort();
-    voiceInputText.textContent = '点击重新开始对话'; // 恢复文字
-    await start_new_round();
-});
-
-// 文字输入逻辑
-sendButton.addEventListener('click', (e) => {
-    const icon = sendButton.querySelector('i.material-icons');
-    // 检查是否存在图标且图标内容为 'stop'
-    if (icon && icon.textContent.trim() === 'stop') {
-        user_abort();
-        return;
-    }
-    const inputValue = textInput.value.trim();
-    if (inputValue) {
-        addMessage(inputValue, true, true);
-        sendTextMessage(inputValue);
-    }
-});
-textInput.addEventListener('keypress', (e) => {
-    if (e.key === 'Enter') {
-        const inputValue = textInput.value.trim();
-        if (inputValue) {
-            addMessage(inputValue, true, true);
-            sendTextMessage(inputValue);
-        }
-    }
-});
-
-// 添加消息到聊天记录
-function addMessage(message, isUser, isNew, replace=false) {
-    if (isNew) {
-        const messageElement = document.createElement('div');
-        messageElement.classList.add('message');
-        messageElement.classList.add(isUser ? 'user' : 'ai');
-        messageElement.innerHTML = `
-            <div class="message-content">${message}</div>
-        `;
-        chatContainer.appendChild(messageElement);
-    } else {
-        // 直接操作 innerHTML 或使用 append 方法
-        const lastMessageContent = chatContainer.lastElementChild.querySelector('.message-content');
-        if (replace)
-        {
-            lastMessageContent.innerHTML = message;
-        }
-        else
-        {
-            lastMessageContent.innerHTML += message;
-        }
-    }
+function scrollChat() {
     chatContainer.scrollTop = chatContainer.scrollHeight;
 }
 
-// 初始设置为语音模式
-setVoiceMode();
+function showUserText(text, preview) {
+    if (!userBubble || !userBubble.isConnected) userBubble = addBubble('user');
+    userBubble.textContent = text;
+    userBubble.classList.toggle('preview', preview);
+    if (!preview) userBubble = null;
+    scrollChat();
+}
 
-function initAudioContext() {
-    if (!audioContext || audioContext.state === 'closed') {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
-    } else if (audioContext.state === 'suspended') {
-        audioContext.resume();
+function dropUserPreview() {
+    if (userBubble) {
+        userBubble.parentElement.remove();
+        userBubble = null;
     }
 }
 
-async function handleResponseStream(responseBody, isNewSession) {
-    const reader = responseBody.getReader();
-    const decoder = new TextDecoder();
+function showAiText(text) {
+    if (!aiBubble || !aiBubble.isConnected) aiBubble = addBubble('ai');
+    aiBubble.textContent = text;
+    scrollChat();
+}
 
+function showNotice(text) {
+    const bubble = addBubble('notice');
+    bubble.textContent = text;
+    scrollChat();
+    setTimeout(() => bubble.parentElement && bubble.parentElement.remove(), 6000);
+}
+
+function voiceIndex() {
+    const dropdown = window.parent.document.getElementById('voiceDropdown');
+    const value = dropdown ? parseInt(dropdown.value, 10) : 0;
+    return Number.isNaN(value) ? 0 : value;
+}
+
+function faceModule() {
+    return window.parent && window.parent.Module;
+}
+
+// A tap counts as user permission to play, so restart the face video if the browser paused it.
+function resumeFaceVideo() {
     try {
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) {
-                return;
-            }
-            const chunk = decoder.decode(value, { stream: true });
-            sse_data_buffer += chunk; // 将新数据追加到缓存区
+        if (window.parent && window.parent.dhResumeVideo) window.parent.dhResumeVideo();
+    } catch (e) { /* not on the face page */ }
+}
 
-            // 根据换行符拆分缓存区中的数据
-            const chunks = sse_data_buffer.split("\n");
-            // 处理完整的 JSON 块
-            for (let i = 0; i < chunks.length - 1; i++) {
-                try {
-                    const data = JSON.parse(chunks[i]);
-                    console.log("Received text:", data.text, sse_startpoint);
-                    console.log("Received audio (Base64):", data.audio.length);
-                    addMessage(data.text, false, sse_startpoint);
-                    sse_startpoint = false;
-                    // 将 Base64 音频数据转换为 Uint8Array
-                    if (data.audio)
-                    {
-                        const audioUint8Array = base64ToUint8Array(data.audio);
-                        audioQueue.push(audioUint8Array); // 将 Uint8Array 推入队列
-                    }
-                    sse_endpoint = data.endpoint;
-                    playAudio();
-                } catch (error) {
-                    console.error("Error parsing chunk:", error);
-                }
-            }
-            // 将最后一个不完整的块保留在缓存区中
-            sse_data_buffer = chunks[chunks.length - 1];
-        }
-    } catch (error) {
-        console.error('流处理异常:', error);
+// ---------------------------------------------------------------- microphone and voice detection
+
+async function startMic() {
+    if (micOn) return true;
+    if (!window.isSecureContext || !navigator.mediaDevices) {
+        showNotice('The microphone only works on a secure page. Open the https:// address instead.');
+        return false;
+    }
+    voiceInputText.textContent = 'Starting the microphone…';
+    try {
+        await recorder.connect(onMicChunk);
+    } catch (e) {
+        console.error('microphone', e);
+        showNotice(e && e.name === 'NotAllowedError'
+            ? 'Microphone access is blocked. Allow it for this site, then tap again.'
+            : 'The microphone could not start. Check that one is connected, then tap again.');
+        voiceInputText.textContent = STATUS[state];
+        return false;
+    }
+    micOn = true;
+    recent = [];
+    bargeRun = 0;
+    connectSocket();
+    return true;
+}
+
+function stopMic() {
+    micOn = false;
+    recorder.stop();
+    recent = [];
+}
+
+function remember(pcm) {
+    recent.push(pcm);
+    if (recent.length > 3) recent.shift();
+}
+
+// Highest speech probability over both 32 ms halves of a chunk (the detector takes 512 samples).
+function speechScore(pcm) {
+    const M = faceModule();
+    if (!M || !M._getAudioVad) return 0;
+    if (!vadPtr) vadPtr = M._malloc(1024);
+    let best = 0;
+    for (let offset = 0; offset + 512 <= pcm.length; offset += 512) {
+        M.HEAPU8.set(new Uint8Array(pcm.buffer, pcm.byteOffset + offset * 2, 1024), vadPtr);
+        const score = M._getAudioVad(vadPtr, 1024);
+        if (score > best) best = score;
+    }
+    return best;
+}
+
+function onMicChunk(pcm) {
+    if (!micOn) return;
+    if (state === 'listening' || state === 'recording') {
+        listen(pcm);
+    } else if (BARGE_IN && (state === 'speaking' || (state === 'thinking' && !awaitingTranscript))) {
+        watchForInterruption(pcm);
     }
 }
 
-// 发送文字消息
-async function sendTextMessage(inputValue) {
-    sendButton.innerHTML = '<i class="material-icons">stop</i>';
-    initAudioContext();
-    if (inputValue) {
-        sse_controller = new AbortController();
-        sse_startpoint = true;
-        sse_endpoint = false;
-        textInput.value = "";
-        // 获取音色名称
-        let characterName = "";
-        const voiceDropdown = window.parent.document.getElementById('voiceDropdown');
-        if (voiceDropdown) {
-            const parsedValue = parseInt(voiceDropdown.value, 10);
-            if (!isNaN(parsedValue)) {
-                characterName = parsedValue;
-            } else {
-                characterName = ""; // 默认值
-            }
-        }
-        let requestBody = {"input_mode": "text", 'prompt': inputValue, 'voice_id': characterName, 'voice_speed': "" }
-        try {
-            const response = await fetch(server_url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(requestBody),
-                signal: sse_controller.signal
-            });
-
-            if (!response.ok) throw new Error(`HTTP错误 ${response.status}`);
-            await handleResponseStream(response.body, true);
-        } catch (error) {
-            if (error.name === 'AbortError') {
-                console.log('请求中止');
-            } else {
-                console.error('请求错误:', error);
-            }
-            start_new_round();
-        }
-    }
-    else
-    {
-        start_new_round();
-    }
+function beginRecording(voiced) {
+    setState('recording');
+    voicedChunks = voiced;
+    silentMs = 0;
+    turnMs = recent.length * CHUNK_MS;
+    paused = false;
+    pendingTranscript = '';
+    userBubble = null;
+    wsSend('reset');
+    for (const chunk of recent) wsSend(chunk.buffer);
+    recent = [];
 }
 
-// 将 Base64 转换为 Uint8Array
-function base64ToUint8Array(base64) {
-    const byteCharacters = atob(base64); // 解码 Base64
-    const byteNumbers = new Uint8Array(byteCharacters.length);
-    for (let i = 0; i < byteCharacters.length; i++) {
-        byteNumbers[i] = byteCharacters.charCodeAt(i);
+function listen(pcm) {
+    const voiced = speechScore(pcm) > SPEECH_SCORE;
+    if (state === 'listening') {
+        if (!voiced) {
+            remember(pcm);
+            return;
+        }
+        beginRecording(0);
     }
-    return byteNumbers;
-}
-
-// 用户中断操作
-async function user_abort() {
-    if (isVoiceMode)
-    {
-        await asr_audio_recorder.stop();
-        if (ws) {
-            isASRActive = false;
-            ws.close();
-            ws = null;
+    wsSend(pcm.buffer);
+    turnMs += CHUNK_MS;
+    if (voiced) {
+        voicedChunks++;
+        silentMs = 0;
+        if (paused) {
+            wsSend('resume');
+            paused = false;
+        }
+    } else {
+        silentMs += CHUNK_MS;
+        if (EARLY_STT && !paused && silentMs >= PAUSE_MS && voicedChunks >= MIN_VOICED_CHUNKS) {
+            wsSend('pause');
+            paused = true;
+        }
+        if (silentMs >= SILENCE_MS) {
+            endTurn();
+            return;
         }
     }
-
-    if (sse_controller)
-    {
-        sse_controller.abort();
-    }
-    if (audioContext && audioContext.state !== 'closed') {
-        audioContext.close().then(() => {
-            console.log('AudioContext已关闭');
-        });
-    }
-    parent.Module._clearAudio();
-    audioQueue = []; // 清空音频队列
-    isPlaying = false; // 标记音频播放结束
-    sendButton.innerHTML = '<i class="material-icons">send</i>'; // 发送图标
+    if (turnMs >= MAX_TURN_MS) endTurn();
 }
 
-// 播放音频
-async function playAudio() {
-    console.log("playAudio", audioQueue.length, isPlaying);
-    if (!isPlaying) {
-        if (audioQueue.length > 0) {
-            let arrayBuffer = audioQueue.shift();
-            isPlaying = true;
-            console.log("playAudio arrayBuffer", audioQueue.length, isPlaying)
+function endTurn() {
+    if (voicedChunks < MIN_VOICED_CHUNKS) {
+        wsSend('reset');
+        setState('listening');
+        return;
+    }
+    wsSend('vad');
+    awaitingTranscript = true;
+    setState('thinking');
+}
 
-            const view = new Uint8Array(arrayBuffer);
-            const arrayBufferPtr = parent.Module._malloc(arrayBuffer.byteLength);
-            parent.Module.HEAPU8.set(view, arrayBufferPtr);
-            console.log("buffer.byteLength", arrayBuffer.byteLength);
-            parent.Module._setAudioBuffer(arrayBufferPtr, arrayBuffer.byteLength);
-            parent.Module._free(arrayBufferPtr);
+function watchForInterruption(pcm) {
+    remember(pcm);
+    bargeRun = speechScore(pcm) > BARGE_SCORE ? bargeRun + 1 : 0;
+    if (bargeRun < BARGE_CHUNKS) return;
+    bargeRun = 0;
+    stopReply();
+    beginRecording(BARGE_CHUNKS);
+}
 
-            // 将 Uint8Array 转换为 ArrayBuffer
-            const arrayBuffer2 = arrayBuffer.buffer;
-            // 解码ArrayBuffer为AudioBuffer
-            audioContext.decodeAudioData(arrayBuffer2, function(audioBuffer) {
-                // 创建BufferSource节点
-                const source = audioContext.createBufferSource();
-                source.buffer = audioBuffer;
-                // 连接到输出并播放
-                source.connect(audioContext.destination);
-                source.start(0);
-                // 当音频播放结束时释放资源
-                source.onended = async function() {
-                    isPlaying = false;
-                    await playAudio();
-                    // audioContext.close();
-                };
-            }, function(error) {
-                console.error('Decode audio error', error);
-            });
+// ---------------------------------------------------------------- speech-to-text socket
+
+function connectSocket() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    const socket = new WebSocket(websocket_url);
+    socket.binaryType = 'arraybuffer';
+    socket.onopen = () => {
+        while (outbox.length && socket.readyState === WebSocket.OPEN) socket.send(outbox.shift());
+    };
+    socket.onmessage = onTranscript;
+    socket.onerror = () => {};
+    socket.onclose = () => {
+        if (ws !== socket) return;
+        ws = null;
+        if (awaitingTranscript) {
+            awaitingTranscript = false;
+            dropUserPreview();
+            showNotice('Lost the connection for a moment. Please say that again.');
+            setState(micOn ? 'listening' : 'idle');
+        } else if (state === 'recording') {
+            setState('listening');
+        }
+    };
+    ws = socket;
+}
+
+function wsSend(data) {
+    if (ws && ws.readyState === WebSocket.OPEN && outbox.length === 0) {
+        ws.send(data);
+        return;
+    }
+    outbox.push(data);
+    if (outbox.length > 600) outbox.splice(0, outbox.length - 600);
+    connectSocket();
+}
+
+function onTranscript(event) {
+    let data;
+    try {
+        data = JSON.parse(event.data);
+    } catch (e) {
+        return;
+    }
+    if (data.idx === -1) {
+        if (!awaitingTranscript) return;
+        awaitingTranscript = false;
+        const text = pendingTranscript.trim();
+        pendingTranscript = '';
+        if (text) {
+            sendTextMessage(text, true);
         } else {
-            if (sse_endpoint) {
-                sendButton.innerHTML = '<i class="material-icons">send</i>'; // 发送图标
-                await start_new_round();
-            }
+            dropUserPreview();
+            if (data.error) showNotice('Speech recognition did not answer. Please try again.');
+            setState(micOn && isVoiceMode ? 'listening' : 'idle');
+        }
+        return;
+    }
+    if (!data.text) return;
+    if (data.finished) {
+        if (!awaitingTranscript) return;
+        pendingTranscript = data.text;
+        showUserText(data.text, false);
+    } else if (state === 'recording' || awaitingTranscript) {
+        showUserText(data.text, true);
+    }
+}
+
+// ---------------------------------------------------------------- replies
+
+function ensurePlayback() {
+    if (!playCtx || playCtx.state === 'closed') {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        playCtx = new Ctx({ latencyHint: 'interactive' });
+    }
+    if (playCtx.state === 'suspended') playCtx.resume().catch(() => {});
+}
+
+function trimHistory() {
+    if (history.length > HISTORY_KEEP) history.splice(0, history.length - HISTORY_KEEP);
+}
+
+async function sendTextMessage(text, fromVoice) {
+    text = (text || '').trim();
+    if (!text) return;
+    stopReply();
+    if (!fromVoice) {
+        dropUserPreview();
+        showUserText(text, false);
+    }
+    const myTurn = ++turn;
+    ensurePlayback();
+    replyAbort = new AbortController();
+    replyText = '';
+    replyDone = false;
+    aiBubble = null;
+    setState('thinking');
+    setSendIcon('stop');
+    const body = {
+        input_mode: 'text',
+        prompt: text,
+        voice_id: voiceIndex(),
+        voice_speed: '',
+        history: history.slice(-HISTORY_SEND),
+    };
+    history.push({ role: 'user', content: text });
+    trimHistory();
+    try {
+        const response = await fetch(server_url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: replyAbort.signal,
+        });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        await readReply(response.body, myTurn);
+    } catch (error) {
+        if (error.name !== 'AbortError' && myTurn === turn) {
+            console.error('reply', error);
+            showNotice('The reply did not come through. Please try again.');
+        }
+    } finally {
+        if (myTurn === turn) {
+            replyDone = true;
+            pump();
         }
     }
+}
+
+async function readReply(stream, myTurn) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    while (true) {
+        const { done, value } = await reader.read();
+        if (myTurn !== turn) {
+            reader.cancel().catch(() => {});
+            return;
+        }
+        if (done) break;
+        pending += decoder.decode(value, { stream: true });
+        let newline;
+        while ((newline = pending.indexOf('\n')) >= 0) {
+            const line = pending.slice(0, newline).trim();
+            pending = pending.slice(newline + 1);
+            if (line) handleReplyLine(line);
+        }
+    }
+}
+
+function handleReplyLine(line) {
+    let data;
+    try {
+        data = JSON.parse(line);
+    } catch (e) {
+        return;
+    }
+    if (data.text || data.audio) {
+        let wav = null;
+        let buffer = null;
+        if (data.audio) {
+            wav = base64ToBytes(data.audio);
+            buffer = wavToAudioBuffer(wav);
+        }
+        playQueue.push({ text: data.text || '', wav, buffer });
+    }
+    if (data.endpoint) replyDone = true;
+    pump();
+}
+
+// Play queued sentences one after another; each sentence's text appears as it starts.
+function pump() {
+    if (playing) return;
+    while (playQueue.length) {
+        const item = playQueue.shift();
+        if (item.text) {
+            replyText += item.text;
+            showAiText(replyText);
+        }
+        if (item.buffer) {
+            startPlayback(item);
+            return;
+        }
+    }
+    if (replyDone && (state === 'thinking' || state === 'speaking') && !awaitingTranscript) finishReply();
+}
+
+function startPlayback(item) {
+    playing = true;
+    setState('speaking');
+    const M = faceModule();
+    if (M && M._setAudioBuffer) {
+        const ptr = M._malloc(item.wav.byteLength);
+        M.HEAPU8.set(item.wav, ptr);
+        M._setAudioBuffer(ptr, item.wav.byteLength);
+        M._free(ptr);
+    }
+    const source = playCtx.createBufferSource();
+    source.buffer = item.buffer;
+    source.connect(playCtx.destination);
+    source.onended = () => {
+        if (currentSource !== source) return;
+        currentSource = null;
+        playing = false;
+        pump();
+    };
+    currentSource = source;
+    source.start();
+}
+
+function finishReply() {
+    if (replyText.trim()) history.push({ role: 'assistant', content: replyText.trim() });
+    trimHistory();
+    replyText = '';
+    setSendIcon('send');
+    recent = [];
+    setState(micOn && isVoiceMode ? 'listening' : 'idle');
+}
+
+// Stop the current reply at once: network, queued sentences, sound and lip movement.
+function stopReply() {
+    turn++;
+    if (replyAbort) {
+        replyAbort.abort();
+        replyAbort = null;
+    }
+    playQueue.length = 0;
+    if (currentSource) {
+        const source = currentSource;
+        currentSource = null;
+        try { source.stop(); } catch (e) { /* already stopped */ }
+    }
+    playing = false;
+    try { faceModule()._clearAudio(); } catch (e) { /* face not ready */ }
+    if (replyText.trim()) {
+        history.push({ role: 'assistant', content: replyText.trim() + ' …' });
+        trimHistory();
+    }
+    replyText = '';
+    replyDone = true;
+    setSendIcon('send');
+}
+
+function base64ToBytes(base64) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+}
+
+// The server sends 16-bit PCM WAV; building the AudioBuffer directly skips the async decoder.
+function wavToAudioBuffer(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let rate = 16000;
+    let channels = 1;
+    let pos = 12;
+    while (pos + 8 <= bytes.byteLength) {
+        const id = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+        const size = view.getUint32(pos + 4, true);
+        if (id === 'fmt ') {
+            channels = view.getUint16(pos + 10, true) || 1;
+            rate = view.getUint32(pos + 12, true) || 16000;
+        } else if (id === 'data') {
+            const start = pos + 8;
+            const frames = Math.floor(Math.min(size, bytes.byteLength - start) / (2 * channels));
+            if (!frames) return null;
+            const buffer = playCtx.createBuffer(1, frames, rate);
+            const out = buffer.getChannelData(0);
+            for (let i = 0; i < frames; i++) out[i] = view.getInt16(start + i * 2 * channels, true) / 32768;
+            return buffer;
+        }
+        pos += 8 + size + (size & 1);
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------- events
+
+toggleButton.addEventListener('click', () => {
+    if (isVoiceMode) setTextMode();
+    else setVoiceMode();
+});
+
+voiceInputArea.addEventListener('keydown', (event) => {
+    if ((event.key === 'Enter' || event.key === ' ') && !event.repeat) {
+        event.preventDefault();
+        voiceInputArea.click();
+    }
+});
+
+voiceInputArea.addEventListener('click', async (event) => {
+    event.preventDefault();
+    ensurePlayback();
+    resumeFaceVideo();
+    if (state === 'idle') {
+        if (await startMic()) setState('listening');
+    } else if (state === 'listening' || state === 'recording') {
+        if (state === 'recording') wsSend('reset');
+        stopMic();
+        setState('idle');
+    } else {
+        awaitingTranscript = false;
+        stopReply();
+        dropUserPreview();
+        if (!micOn) await startMic();
+        setState(micOn ? 'listening' : 'idle');
+    }
+});
+
+function submitTyped() {
+    const value = textInput.value.trim();
+    if (!value) return;
+    textInput.value = '';
+    ensurePlayback();
+    resumeFaceVideo();
+    sendTextMessage(value, false);
+}
+
+sendButton.addEventListener('click', () => {
+    if (sendButton.dataset.mode === 'stop') {
+        stopReply();
+        setState(micOn && isVoiceMode ? 'listening' : 'idle');
+        return;
+    }
+    submitTyped();
+});
+
+textInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        submitTyped();
+    }
+});
+
+setVoiceMode();
+setState('idle');
+setSendIcon('send');
+if (!window.isSecureContext) {
+    voiceInputText.textContent = 'Open the https:// address to use the microphone';
 }
