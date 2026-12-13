@@ -11,7 +11,8 @@ Server (`web_demo/server_fast.py`, `web_demo/voiceapi/cloud.py`)
 - Fully asynchronous: a slow reply never holds up other requests.
 - Replies are cut into sentences while the chat model is still writing. The first piece is
   short so the face starts talking sooner; up to three sentences are voiced at once and
-  played in order, with no fixed waits.
+  played in order, with no fixed waits. A period followed by a lowercase word (as in
+  "5 p.m. today") does not end a sentence, so the voice does not pause mid-sentence.
 - Early speech-to-text: when you pause briefly, the server already transcribes what you said,
   so the text is usually ready the moment your turn ends.
 - Silence is trimmed from each voice clip and the audio is resampled to the 16 kHz the face
@@ -25,6 +26,11 @@ Server (`web_demo/server_fast.py`, `web_demo/voiceapi/cloud.py`)
 Browser (`web_demo/static/js/`)
 - Each video frame goes to the graphics chip once. Upstream copied every frame through two
   canvases and read it back from the graphics chip, which is slow on phones and small PCs.
+- The face engine's two input pictures (the face area and the face mesh) and the frame-number
+  marker are drawn in one pass and read back from the graphics chip together: one wait per
+  frame where the browser reports frame times, two otherwise, instead of three. On an Intel
+  UHD 630 test machine the work per frame went from about 15.9 ms to 14.0 ms; about 8.6 ms
+  of what is left is the face engine's own WebAssembly math.
 - `requestVideoFrameCallback` gives the exact video frame, so the mouth stays in step with
   the body. If a browser lacks it or it misbehaves, the page falls back to a timer, and after
   repeated errors to the original CPU path.
@@ -104,6 +110,7 @@ Add them to the address, for example `https://<address>:8888/?fps=1&silence=900`
 | `bargein=1` | lets you interrupt the avatar by talking (use headphones) |
 | `rvfc=0` | uses a timer instead of `requestVideoFrameCallback` |
 | `gpu=0` | uses the original CPU drawing path |
+| `onepass=0` | makes the face engine's two input pictures in separate steps, as upstream does |
 
 ## Settings
 

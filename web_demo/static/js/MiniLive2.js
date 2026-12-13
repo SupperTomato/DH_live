@@ -18,9 +18,11 @@ let CONFIG = {
 //   ?fps=1   show speed figures on the video
 //   ?rvfc=0  time frames with the page timer instead of the video's own frame callbacks
 //   ?gpu=0   use the original frame path (a full CPU copy of every video frame)
+//   ?onepass=0  make the face engine's two input pictures in separate steps, as before
 const PAGE_PARAMS = new URLSearchParams(window.location.search);
 if (PAGE_PARAMS.get('fps') === '1') CONFIG.showFPS = true;
 const ALLOW_GPU_PATH = PAGE_PARAMS.get('gpu') !== '0';
+const ALLOW_FACE_PASS = PAGE_PARAMS.get('onepass') !== '0';
 const ALLOW_RVFC = PAGE_PARAMS.get('rvfc') !== '0' &&
     typeof HTMLVideoElement !== 'undefined' &&
     'requestVideoFrameCallback' in HTMLVideoElement.prototype;
@@ -35,6 +37,7 @@ const THRESHOLD = 128;
 let chromaKeyCanvas = null;
 let chromaKeyGl = null;
 let chromaKeyProgram = null;
+let chromaKeyUniforms = null;
 let chromaKeyTextures = { foreground: null };
 
 let frameIndexCanvas = null;
@@ -47,7 +50,7 @@ let frameCallbackHandle = 0;
 let rvfcBroken = false;      // video frame callbacks did not work well here; use the timer instead
 let gpuPathBroken = false;   // the GPU path kept failing; use the original CPU copy path
 let fastErrors = 0;
-window.dhStats = { mode: 'starting', fps: 0, workMs: 0, frames: 0, errors: 0 };
+window.dhStats = { mode: 'starting', fps: 0, workMs: 0, frames: 0, errors: 0, waits: null };
 
 class VideoProcessor {
     constructor() {
@@ -252,14 +255,18 @@ function initChromaKeyGL() {
         return;
     }
 
+    // u_uvOffset and u_uvScale pick the part of the video to draw: the whole picture for the
+    // screen, or the face area and the frame marker for the face engine (see drawFaceInputs).
     const vertexShaderSource = `#version 300 es
         in vec2 a_position;
         in vec2 a_texCoord;
+        uniform vec2 u_uvOffset;
+        uniform vec2 u_uvScale;
         out vec2 v_texCoord;
 
         void main() {
             gl_Position = vec4(a_position, 0.0, 1.0);
-            v_texCoord = a_texCoord;
+            v_texCoord = u_uvOffset + a_texCoord * u_uvScale;
         }
     `;
 
@@ -272,9 +279,16 @@ function initChromaKeyGL() {
         uniform float u_similarity;
         uniform float u_smoothness;
         uniform float u_spill;
+        uniform int u_mode;   // 0: the picture as shown, 1: the face area for the face engine
         out vec4 outColor;
 
         void main() {
+            // The face area matches what the original 2D canvas copy gave the face engine:
+            // nothing outside the picture, and no colour where the background was removed.
+            if (u_mode == 1 && (any(lessThan(v_texCoord, vec2(0.0))) || any(greaterThan(v_texCoord, vec2(1.0))))) {
+                outColor = vec4(0.0);
+                return;
+            }
             vec4 fg = texture(u_foreground, v_texCoord);
 
             vec3 keyColor = u_keyColor;
@@ -289,6 +303,9 @@ function initChromaKeyGL() {
             color = mix(color, fg.rgb, edgeMask * 0.5);
 
             outColor = vec4(color, mask);
+            if (u_mode == 1 && mask < 0.5 / 255.0) {
+                outColor = vec4(0.0);
+            }
         }
     `;
 
@@ -343,7 +360,13 @@ function initChromaKeyGL() {
     chromaKeyGl.texParameteri(chromaKeyGl.TEXTURE_2D, chromaKeyGl.TEXTURE_MIN_FILTER, chromaKeyGl.LINEAR);
     chromaKeyGl.texParameteri(chromaKeyGl.TEXTURE_2D, chromaKeyGl.TEXTURE_MAG_FILTER, chromaKeyGl.LINEAR);
 
+    chromaKeyUniforms = {
+        uvOffset: chromaKeyGl.getUniformLocation(chromaKeyProgram, 'u_uvOffset'),
+        uvScale: chromaKeyGl.getUniformLocation(chromaKeyProgram, 'u_uvScale'),
+        mode: chromaKeyGl.getUniformLocation(chromaKeyProgram, 'u_mode'),
+    };
     updateChromaKeySettings();
+    initFacePass();
 }
 
 // The settings do not change from frame to frame, so they go to the GPU once instead of
@@ -365,11 +388,15 @@ function processChromaKey(foregroundSource) {
         return foregroundSource;
     }
     const g = chromaKeyGl;
+    g.bindFramebuffer(g.FRAMEBUFFER, null);
     g.viewport(0, 0, chromaKeyCanvas.width, chromaKeyCanvas.height);
     g.clearColor(0, 0, 0, 0);
     g.clear(g.COLOR_BUFFER_BIT);
 
     g.useProgram(chromaKeyProgram);
+    g.uniform2f(chromaKeyUniforms.uvOffset, 0, 0);
+    g.uniform2f(chromaKeyUniforms.uvScale, 1, 1);
+    g.uniform1i(chromaKeyUniforms.mode, 0);
     g.activeTexture(g.TEXTURE0);
     g.bindTexture(g.TEXTURE_2D, chromaKeyTextures.foreground);
     g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, foregroundSource);
@@ -612,6 +639,9 @@ async function init_gl() {
             }
         `;
 
+        // The one-pass face input (initFacePass) builds the same program in the green-screen context.
+        meshShaderSources = { vertex: vertexShaderSource, fragment: fragmentShaderSource };
+
         // Compile shaders and link program
         const vertexShader = gl.createShader(gl.VERTEX_SHADER);
         gl.shaderSource(vertexShader, vertexShaderSource);
@@ -657,6 +687,7 @@ async function init_gl() {
         await new Promise((resolve) => {
             const image = new Image();
             image.onload = function () {
+                bsTextureImage = image;
                 gl.bindTexture(gl.TEXTURE_2D, texture_bs);
                 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
                 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -678,6 +709,7 @@ async function init_gl() {
 async function setupVertsBuffers() {
         gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(objData.vertices), gl.STATIC_DRAW);
+        updateFaceMeshBuffers();
 }
 
 async function newVideoTask() {
@@ -905,6 +937,255 @@ function readFrameMarker(width, height) {
     return videoProcessor.decodeModuloFromPixels(markerTopDown);
 }
 
+// Map a frame number onto the video loop, as findRealFrame does.
+function wrapFrameIndex(frame) {
+    const total = dataSets.length;
+    return total >= MODULO_N ? ((frame % total) + total) % total : frame;
+}
+
+// ---------------------------------------------------------------- one-pass face input
+//
+// The face engine needs two small pictures for every frame: the face area of the video, scaled
+// to model_size, and the face mesh drawn for that frame. The original code made them in separate
+// places and waited for the graphics chip three times per frame (frame marker, face area, mesh).
+// Here the face area, the mesh and a copy of the frame marker are drawn into one off-screen
+// picture in the green-screen context and read back with a single wait.
+//   'video-frame' mode: the frame's own timestamp gives its number, and the marker in the same
+//                       read confirms it, so one wait per frame (two on the rare miss).
+//   'gpu-timer' mode:   the marker is read first, as before, then the one pass: two waits.
+// Turn it off with ?onepass=0.
+//
+// Off-screen picture, model_size wide and FACE_ROWS high, rows counted from the bottom:
+//   rows   0 .. 183   face mesh, laid out exactly as the separate mesh canvas gave it
+//   rows 184 .. 367   face area, drawn upside down so it reads back top row first, like getImageData
+//   rows 368 .. 369   the 2x2 frame-number marker, in columns 0 and 1
+const FACE_ROWS = model_size * 2 + 2;
+const FACE_BYTES = model_size * model_size * 4;
+const facePixels = new Uint8Array(model_size * FACE_ROWS * 4);
+let faceTarget = null;          // off-screen framebuffer
+let faceMesh = null;            // the face mesh program and buffers in the green-screen context
+let facePassBroken = false;
+let facePassErrors = 0;
+let faceImageData = null;
+let meshShaderSources = null;   // set by init_gl
+let bsTextureImage = null;      // set by init_gl
+let frameTimeTrusted = true;    // false once frame timestamps keep disagreeing with the marker
+let frameTimeMisses = 0;
+
+function linkProgram(g, vertexSource, fragmentSource) {
+    const program = g.createProgram();
+    for (const [type, source] of [[g.VERTEX_SHADER, vertexSource], [g.FRAGMENT_SHADER, fragmentSource]]) {
+        const shader = g.createShader(type);
+        g.shaderSource(shader, source);
+        g.compileShader(shader);
+        if (!g.getShaderParameter(shader, g.COMPILE_STATUS)) throw new Error(g.getShaderInfoLog(shader));
+        g.attachShader(program, shader);
+    }
+    g.linkProgram(program);
+    if (!g.getProgramParameter(program, g.LINK_STATUS)) throw new Error(g.getProgramInfoLog(program));
+    return program;
+}
+
+function initFacePass() {
+    faceTarget = null;
+    faceMesh = null;
+    if (!ALLOW_FACE_PASS || !chromaKeyGl || !chromaKeyProgram || !meshShaderSources || !objData) return;
+    const g = chromaKeyGl;
+    try {
+        const program = linkProgram(g, meshShaderSources.vertex, meshShaderSources.fragment);
+        const uniforms = {
+            world: g.getUniformLocation(program, 'gWorld0'),
+            vertBuffer: g.getUniformLocation(program, 'vertBuffer'),
+            bsVec: g.getUniformLocation(program, 'bsVec'),
+        };
+        g.useProgram(program);
+        g.uniformMatrix4fv(g.getUniformLocation(program, 'gProjection'), false, cerateOrthoMatrix());
+        g.uniform1i(g.getUniformLocation(program, 'texture_bs'), 1);   // unit 0 holds the video frame
+
+        // The mesh keeps its vertex layout in its own vertex array, so the green-screen quad's
+        // layout (in the default one) stays as it is.
+        const vao = g.createVertexArray();
+        g.bindVertexArray(vao);
+        const positions = g.createBuffer();
+        g.bindBuffer(g.ARRAY_BUFFER, positions);
+        g.enableVertexAttribArray(0);
+        g.vertexAttribPointer(0, 3, g.FLOAT, false, 20, 0);
+        g.enableVertexAttribArray(1);
+        g.vertexAttribPointer(1, 2, g.FLOAT, false, 20, 12);
+        const indices = g.createBuffer();
+        g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, indices);
+        g.bindVertexArray(null);
+
+        g.activeTexture(g.TEXTURE1);
+        g.bindTexture(g.TEXTURE_2D, g.createTexture());
+        if (bsTextureImage) {
+            g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, bsTextureImage);
+        }
+        g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE);
+        g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
+        g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR);
+        g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+        g.activeTexture(g.TEXTURE0);
+
+        const fbo = g.createFramebuffer();
+        const color = g.createRenderbuffer();
+        g.bindRenderbuffer(g.RENDERBUFFER, color);
+        g.renderbufferStorage(g.RENDERBUFFER, g.RGBA8, model_size, FACE_ROWS);
+        const depth = g.createRenderbuffer();
+        g.bindRenderbuffer(g.RENDERBUFFER, depth);
+        g.renderbufferStorage(g.RENDERBUFFER, g.DEPTH_COMPONENT16, model_size, FACE_ROWS);
+        g.bindRenderbuffer(g.RENDERBUFFER, null);
+        g.bindFramebuffer(g.FRAMEBUFFER, fbo);
+        g.framebufferRenderbuffer(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.RENDERBUFFER, color);
+        g.framebufferRenderbuffer(g.FRAMEBUFFER, g.DEPTH_ATTACHMENT, g.RENDERBUFFER, depth);
+        const status = g.checkFramebufferStatus(g.FRAMEBUFFER);
+        g.bindFramebuffer(g.FRAMEBUFFER, null);
+        if (status !== g.FRAMEBUFFER_COMPLETE) throw new Error('off-screen picture not available (' + status + ')');
+
+        faceMesh = { program, uniforms, vao, positions, indices, count: 0 };
+        faceTarget = fbo;
+        updateFaceMeshBuffers();
+    } catch (error) {
+        console.warn('Making the face pictures in separate steps instead:', error);
+        faceMesh = null;
+        faceTarget = null;
+    }
+}
+
+// The mesh data changes with the character (see setupVertsBuffers).
+function updateFaceMeshBuffers() {
+    if (!faceMesh || !objData) return;
+    const g = chromaKeyGl;
+    g.bindVertexArray(faceMesh.vao);
+    g.bindBuffer(g.ARRAY_BUFFER, faceMesh.positions);
+    g.bufferData(g.ARRAY_BUFFER, new Float32Array(objData.vertices), g.STATIC_DRAW);
+    g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, faceMesh.indices);
+    g.bufferData(g.ELEMENT_ARRAY_BUFFER, new Uint16Array(objData.faces), g.STATIC_DRAW);
+    g.bindVertexArray(null);
+    faceMesh.count = objData.faces.length;
+}
+
+function facePassReady() {
+    return ALLOW_FACE_PASS && !facePassBroken && !!faceTarget && !!faceMesh && imageDataPtr !== null;
+}
+
+// Draw both face pictures and the marker copy for frame `index`, then read them back with one
+// wait. The video frame must already be on texture unit 0 (processChromaKey puts it there).
+// Returns the frame-number marker found in the same read.
+function drawFaceInputs(index, width, height, bsArray) {
+    const g = chromaKeyGl;
+    const dataSet = dataSets[index];
+    const rect = dataSet.rect;
+    prepareDataSet(dataSet);
+    g.bindFramebuffer(g.FRAMEBUFFER, faceTarget);
+    try {
+        g.viewport(0, 0, model_size, FACE_ROWS);
+        g.clearColor(0.5, 0.5, 0.5, 0);
+        g.clear(g.COLOR_BUFFER_BIT | g.DEPTH_BUFFER_BIT);
+
+        // face mesh, with the same settings as render()
+        g.viewport(0, 0, model_size, model_size);
+        g.useProgram(faceMesh.program);
+        g.bindVertexArray(faceMesh.vao);
+        g.uniformMatrix4fv(faceMesh.uniforms.world, false, dataSet._matrix);
+        g.uniform2fv(faceMesh.uniforms.vertBuffer, dataSet._subPoints);
+        g.uniform1fv(faceMesh.uniforms.bsVec, bsArray);
+        g.enable(g.DEPTH_TEST);
+        g.enable(g.CULL_FACE);
+        g.cullFace(g.BACK);
+        g.frontFace(g.CW);
+        g.drawElements(g.TRIANGLES, faceMesh.count, g.UNSIGNED_SHORT, 0);
+        g.disable(g.DEPTH_TEST);
+        g.disable(g.CULL_FACE);
+        g.bindVertexArray(null);
+
+        // face area: rect is [left, top, right, bottom] in video pixels
+        g.useProgram(chromaKeyProgram);
+        g.viewport(0, model_size, model_size, model_size);
+        g.uniform2f(chromaKeyUniforms.uvOffset, rect[0] / width, rect[3] / height);
+        g.uniform2f(chromaKeyUniforms.uvScale, (rect[2] - rect[0]) / width, (rect[1] - rect[3]) / height);
+        g.uniform1i(chromaKeyUniforms.mode, 1);
+        g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+
+        // frame-number marker: the video's top-right 2x2 pixels, the right way up
+        g.viewport(0, model_size * 2, 2, 2);
+        g.uniform2f(chromaKeyUniforms.uvOffset, (width - 2) / width, 0);
+        g.uniform2f(chromaKeyUniforms.uvScale, 2 / width, 2 / height);
+        g.uniform1i(chromaKeyUniforms.mode, 0);
+        g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+
+        g.readPixels(0, 0, model_size, FACE_ROWS, g.RGBA, g.UNSIGNED_BYTE, facePixels);
+    } finally {
+        g.disable(g.DEPTH_TEST);
+        g.disable(g.CULL_FACE);
+        g.bindVertexArray(null);
+        g.bindFramebuffer(g.FRAMEBUFFER, null);
+    }
+    // The marker's top row is the higher of its two rows.
+    const row = model_size * 4;
+    const marker = row * model_size * 2;
+    markerTopDown.set(facePixels.subarray(marker + row, marker + row + 8), 0);
+    markerTopDown.set(facePixels.subarray(marker, marker + 8), 8);
+    return videoProcessor.decodeModuloFromPixels(markerTopDown);
+}
+
+// Make the face pictures for this frame in one pass. Returns the frame number, or -1 when the
+// separate steps should be used for this frame.
+function faceInputsOnePass(roughFrame, mode, width, height) {
+    try {
+        Module._updateBlendShape(bsPtr, 12 * 4);
+        const bsArray = new Float32Array(Module.HEAPU8.buffer, bsPtr, 12);
+        let frameIndex;
+        let waits;
+        if (mode === 'video-frame' && frameTimeTrusted) {
+            const guess = clampFrameIndex(wrapFrameIndex(roughFrame));
+            const marker = drawFaceInputs(guess, width, height, bsArray);
+            frameIndex = guess;
+            waits = 1;
+            if (marker !== guess % MODULO_N) {
+                frameIndex = clampFrameIndex(videoProcessor.findRealFrame(roughFrame, marker));
+                if (frameIndex !== guess) {
+                    drawFaceInputs(frameIndex, width, height, bsArray);
+                    waits = 2;
+                }
+                if (++frameTimeMisses >= 5) {
+                    frameTimeTrusted = false;
+                    console.warn('Frame timestamps do not match the frames here; reading the frame marker first.');
+                }
+            } else if (frameTimeMisses > 0) {
+                frameTimeMisses = Math.max(0, frameTimeMisses - 0.05);
+            }
+        } else {
+            frameIndex = clampFrameIndex(videoProcessor.findRealFrame(roughFrame, readFrameMarker(width, height)));
+            drawFaceInputs(frameIndex, width, height, bsArray);
+            waits = 2;
+        }
+        facePassErrors = 0;
+        window.dhStats.waits = waits;
+        return frameIndex;
+    } catch (error) {
+        frameError(error);
+        if (++facePassErrors >= 5 && !facePassBroken) {
+            facePassBroken = true;
+            console.warn('The one-pass face pictures keep failing; using the separate steps.');
+        }
+        return -1;
+    }
+}
+
+// Run the face engine on the pictures from drawFaceInputs and paste its result into the frame.
+function pasteFace(index) {
+    const rect = dataSets[index].rect;
+    const heap = Module.HEAPU8;
+    heap.set(facePixels.subarray(FACE_BYTES, FACE_BYTES * 2), imageDataPtr);
+    heap.set(facePixels.subarray(0, FACE_BYTES), imageDataGlPtr);
+    Module._processImage(imageDataPtr, model_size, model_size, imageDataGlPtr, index);
+    if (!faceImageData) faceImageData = new ImageData(model_size, model_size);
+    faceImageData.data.set(Module.HEAPU8.subarray(imageDataPtr, imageDataPtr + FACE_BYTES));
+    resizedCtx.putImageData(faceImageData, 0, 0);
+    ctx_video.drawImage(resizedCanvas, 0, 0, model_size, model_size, rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+}
+
 function renderFrameGpu(now, roughFrame, mode) {
     const start = performance.now();
     const width = canvas_video.width;
@@ -914,11 +1195,19 @@ function renderFrameGpu(now, roughFrame, mode) {
         chromaKeyCanvas.height = height;
     }
     processChromaKey(videoProcessor.video);
-    const frameIndex = clampFrameIndex(videoProcessor.findRealFrame(roughFrame, readFrameMarker(width, height)));
 
-    ctx_video.clearRect(0, 0, width, height);
-    ctx_video.drawImage(chromaKeyCanvas, 0, 0, width, height);
-    processDataSet(frameIndex);
+    const onePassIndex = facePassReady() ? faceInputsOnePass(roughFrame, mode, width, height) : -1;
+    if (onePassIndex >= 0) {
+        ctx_video.clearRect(0, 0, width, height);
+        ctx_video.drawImage(chromaKeyCanvas, 0, 0, width, height);
+        pasteFace(onePassIndex);
+    } else {
+        const frameIndex = clampFrameIndex(videoProcessor.findRealFrame(roughFrame, readFrameMarker(width, height)));
+        ctx_video.clearRect(0, 0, width, height);
+        ctx_video.drawImage(chromaKeyCanvas, 0, 0, width, height);
+        processDataSet(frameIndex);
+        window.dhStats.waits = 3;
+    }
     recordFrame(now, performance.now() - start, mode);
 }
 
@@ -957,6 +1246,7 @@ function renderFrameLegacy(currentTime) {
     }
 
     processDataSet(currentFrameIndex);
+    window.dhStats.waits = null;
     recordFrame(currentTime, performance.now() - start, 'cpu-copy');
 }
 
@@ -980,7 +1270,8 @@ function recordFrame(now, workMs, mode) {
         ctx_video.fillStyle = 'white';
         ctx_video.font = '16px Arial';
         ctx_video.textAlign = 'right';
-        ctx_video.fillText(`FPS: ${stats.fps}  work: ${stats.workMs.toFixed(1)} ms  (${mode})`, canvas_video.width - 10, 20);
+        const waits = stats.waits === null ? '' : `  GPU waits: ${stats.waits}`;
+        ctx_video.fillText(`FPS: ${stats.fps}  work: ${stats.workMs.toFixed(1)} ms${waits}  (${mode})`, canvas_video.width - 10, 20);
     }
 }
 
@@ -991,6 +1282,14 @@ async function initMemory() {
     bsPtr = Module._malloc(12 * 4); // 12 floats for blend shape
 }
 
+// Typed copies of a frame's points, made once and reused on every loop of the video.
+function prepareDataSet(dataSet) {
+    if (!dataSet._matrix) {
+        dataSet._matrix = new Float32Array(dataSet.points.slice(0, 16));
+        dataSet._subPoints = new Float32Array(dataSet.points.slice(16));
+    }
+}
+
 function processDataSet(currentDataSetIndex) {
     if (isPaused) {
         return;
@@ -998,12 +1297,7 @@ function processDataSet(currentDataSetIndex) {
     const dataSet = dataSets[currentDataSetIndex];
     if (!dataSet) return;
     const rect = dataSet.rect;
-
-    // Typed copies of this frame's points are made once and reused on every loop of the video.
-    if (!dataSet._matrix) {
-        dataSet._matrix = new Float32Array(dataSet.points.slice(0, 16));
-        dataSet._subPoints = new Float32Array(dataSet.points.slice(16));
-    }
+    prepareDataSet(dataSet);
 
     Module._updateBlendShape(bsPtr, 12 * 4);
     const bsArray = new Float32Array(Module.HEAPU8.buffer, bsPtr, 12);

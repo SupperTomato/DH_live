@@ -248,9 +248,19 @@ class Chunker:
                     break  # the next character decides whether this ends a sentence
                 if b[end].isspace():
                     run = b[i:end]
-                    if any(c in ".!?" for c in run):
+                    if any(c in "!?" for c in run):
+                        kind = "strong"
+                    elif "." in run:
                         if not (run[0] == "." and self._abbreviation(b, i)):
-                            kind = "strong"
+                            # after a period, a lowercase word means an abbreviation such as
+                            # "p.m. today", not a new sentence, so wait for that word
+                            j = end
+                            while j < n and b[j].isspace():
+                                j += 1
+                            if j >= n:
+                                break
+                            if not b[j].islower():
+                                kind = "strong"
                     else:
                         kind = "weak"
             if kind:
