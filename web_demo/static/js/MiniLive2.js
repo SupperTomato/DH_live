@@ -34,6 +34,7 @@ let CONFIG = {
 //   ?key=classic  use the original green-screen removal
 //   ?bgblur=3  how soft the room behind the character looks (0 = sharp, up to 12)
 //   ?sidefade=0.05  soften a person cut off by the video's left or right side (0 = hard edge)
+//   ?paste=box  paste the face engine's whole picture over the face, as before (see "Face paste")
 const PAGE_PARAMS = new URLSearchParams(window.location.search);
 if (PAGE_PARAMS.get('fps') === '1') CONFIG.showFPS = true;
 if (PAGE_PARAMS.get('key') === 'classic') CONFIG.chromaKey.style = 'classic';
@@ -67,7 +68,7 @@ let frameCallbackHandle = 0;
 let rvfcBroken = false;      // video frame callbacks did not work well here; use the timer instead
 let gpuPathBroken = false;   // the GPU path kept failing; use the original CPU copy path
 let fastErrors = 0;
-window.dhStats = { mode: 'starting', fps: 0, workMs: 0, frames: 0, errors: 0, waits: null };
+window.dhStats = { mode: 'starting', fps: 0, workMs: 0, frames: 0, errors: 0, waits: null, pasteMs: 0, pasted: null };
 
 // ==================== Mouth movement ====================
 // The face engine turns speech into six mouth-shape numbers, one set per 40 ms step, but only
@@ -98,10 +99,10 @@ const MOUTH_SMOOTH = pageNumber('mouthsmooth', 0.1, 0, 0.33);
 const MOUTH_LEAD = pageNumber('mouthlead', 0, -300, 300) / 1000;
 const MOUTH_GUARD = PAGE_PARAMS.get('mouthguard') !== '0';
 const MOUTH_STEP = 0.04;            // seconds per engine step
-const MOUTH_STEP_BYTES = 1280;      // one step of 16 kHz mono 16-bit sound
-// Silence added before and after each sentence. The engine's memory of the last sentence takes
-// about a second of silence to fade (clearing the sound does not reset it), so a long lead-in
-// makes every sentence start the same way. It costs about 20 extra engine steps per sentence.
+const MOUTH_STEP_SAMPLES = 640;     // one step of 16 kHz sound
+// Silence added before and after each sentence. The engine's memory is wiped before every
+// sentence (see resetMouthMemory) and the lead-in lets it settle from there the same way each
+// time. It costs 25 extra engine steps (about 4 ms) per sentence.
 const MOUTH_PAD_BEFORE = 25;
 const MOUTH_PAD_AFTER = 5;
 const MOUTH_JAW_RANGE = [-10, 34];  // past this the jaw shape breaks up (purple lips, odd teeth)
@@ -116,8 +117,8 @@ const MOUTH_PRESS_SOFT = 2.5, MOUTH_PRESS_MAX = 6;
 const MOUTH_OPEN_SOFT = 36.5, MOUTH_OPEN_MAX = 48.5;
 const MOUTH_EASE = 0.09;            // seconds to ease into and out of a sentence
 // The closed mouth between sentences: what the engine itself settles on after real speech. (Its
-// answer to silence drifts with what it heard before, because clearing the sound does not reset
-// its memory, so a fixed shape is steadier.)
+// own answer to silence depends on the last open shape its lip guard remembers, so a fixed shape
+// is steadier.)
 const MOUTH_REST = [-0.17, 0.28, -5.96, -2.17, -1.73, -3.13];
 const MOUTH_REST_GAP = MOUTH_REST.reduce((sum, value, i) => sum + value * MOUTH_GAP[i], 0);
 
@@ -134,6 +135,7 @@ let mouthBroken = false;    // reading tracks failed here; use the fallback from
 let mouthQueue = Promise.resolve();
 let mouthGeneration = 0;    // grows on stop(); reads asked for before it are dropped
 let mouthShowAt = 0;        // when the frame being made is expected on screen (performance.now() ms)
+let mouthResetWorks = null; // whether the last memory reset worked (null: not tried yet)
 
 // Give the page a turn between slices of work (timers are slowed down in background tabs).
 const mouthYield = (() => {
@@ -150,22 +152,6 @@ const mouthYield = (() => {
     });
 })();
 
-function writeWavHeader(view, dataBytes) {
-    view.setUint32(0, 0x52494646);              // 'RIFF'
-    view.setUint32(4, 36 + dataBytes, true);
-    view.setUint32(8, 0x57415645);              // 'WAVE'
-    view.setUint32(12, 0x666d7420);             // 'fmt '
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);                // plain PCM
-    view.setUint16(22, 1, true);                // mono
-    view.setUint32(24, 16000, true);
-    view.setUint32(28, 32000, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    view.setUint32(36, 0x64617461);             // 'data'
-    view.setUint32(40, dataBytes, true);
-}
-
 // Where the sound sits in a WAV file, or null when it is not one.
 function wavInfo(bytes) {
     if (!bytes || bytes.byteLength < 12) return null;
@@ -181,6 +167,10 @@ function wavInfo(bytes) {
             info.channels = view.getUint16(pos + 10, true) || 1;
             info.rate = view.getUint32(pos + 12, true) || 16000;
             info.bits = view.getUint16(pos + 22, true) || 16;
+            // "Extensible" files name the real format further on.
+            if (info.format === 0xfffe && size >= 26 && pos + 34 <= bytes.byteLength) {
+                info.format = view.getUint16(pos + 32, true);
+            }
         } else if (id === 0x64617461) {
             info.start = pos + 8;
             info.length = Math.max(0, Math.min(size, bytes.byteLength - info.start));
@@ -191,22 +181,138 @@ function wavInfo(bytes) {
     return null;
 }
 
-// The sound the engine reads for one sentence. 16 kHz speech (what the server sends) gets silence
-// before and after, so the mouth starts from and returns to the engine's closed shape.
-function mouthSound(wav) {
+// A WAV file's sound as 16 kHz mono 16-bit samples, the only kind the engine understands (it reads
+// plain samples and would take a file's header for sound), or null when it cannot be read.
+// The server sends 16 kHz already; anything else is mixed down and resampled here.
+function soundSamples(wav) {
     const info = wavInfo(wav);
     if (!info || !info.length) return null;
-    if (info.format !== 1 || info.channels !== 1 || info.rate !== 16000 || info.bits !== 16) {
-        const seconds = info.length / (info.rate * info.channels * info.bits / 8);
-        return { bytes: wav, steps: Math.ceil(seconds / MOUTH_STEP) + 3, skip: 0 };
+    const { format, channels, rate, bits } = info;
+    const pcm = format === 1 && (bits === 8 || bits === 16 || bits === 24 || bits === 32);
+    if (!pcm && !(format === 3 && bits === 32)) return null;
+    const size = bits / 8;
+    const count = Math.floor(info.length / (size * channels));
+    if (!count || rate < 4000 || rate > 384000) return null;
+    const view = new DataView(wav.buffer, wav.byteOffset + info.start, count * size * channels);
+    if (pcm && bits === 16 && channels === 1 && rate === 16000) {
+        const out = new Int16Array(count);
+        for (let i = 0; i < count; i++) out[i] = view.getInt16(2 * i, true);
+        return out;
     }
-    const length = info.length & ~1;
-    const before = MOUTH_PAD_BEFORE * MOUTH_STEP_BYTES;
-    const after = MOUTH_PAD_AFTER * MOUTH_STEP_BYTES;
-    const out = new Uint8Array(44 + before + length + after);
-    writeWavHeader(new DataView(out.buffer), before + length + after);
-    out.set(wav.subarray(info.start, info.start + length), 44 + before);
-    return { bytes: out, steps: Math.ceil((before + length + after) / MOUTH_STEP_BYTES), skip: MOUTH_PAD_BEFORE };
+    const mono = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+        let sum = 0;
+        for (let c = 0; c < channels; c++) {
+            const at = (i * channels + c) * size;
+            sum += !pcm ? view.getFloat32(at, true)
+                : bits === 16 ? view.getInt16(at, true) / 32768
+                : bits === 8 ? (view.getUint8(at) - 128) / 128
+                : bits === 24 ? ((view.getInt8(at + 2) << 16) | (view.getUint8(at + 1) << 8) | view.getUint8(at)) / 8388608
+                : view.getInt32(at, true) / 2147483648;
+        }
+        mono[i] = sum / channels;
+    }
+    return resampleTo16k(mono, rate);
+}
+
+// Windowed-sinc resampling, shaped like the server's (soxr): everything up to about 7.3 kHz is kept
+// and the rest is cut off before 8 kHz, so nothing folds back into the speech the engine hears.
+// The engine does use the top of that range: cutting it from 7.4 kHz moves the mouth by up to 5.
+function resampleTo16k(x, rate) {
+    const n = Math.floor(x.length * 16000 / rate);
+    const out = new Int16Array(n);
+    const toInt = (v) => Math.max(-32768, Math.min(32767, Math.round(v * 32768)));
+    if (rate === 16000) {
+        for (let i = 0; i < n; i++) out[i] = toInt(x[i]);
+        return out;
+    }
+    // Output sample i sits at source position i * down / up; its fraction repeats every `up`
+    // samples, so the filter for each fraction is worked out once.
+    let g = rate;
+    for (let b = 16000; b;) [g, b] = [b, g % b];
+    const up = 16000 / g;
+    const down = rate / g;
+    const cut = 0.48 * Math.min(1, up / down);    // half-strength point, in cycles per source sample
+    const half = Math.ceil(16 / cut);             // 32 zero crossings each side
+    const taps = 2 * half;
+    const table = new Float32Array(up * taps);
+    for (let p = 0; p < up; p++) {
+        let sum = 0;
+        for (let k = 0; k < taps; k++) {
+            const t = k - half + 1 - p / up;
+            const sinc = t === 0 ? 2 * cut : Math.sin(2 * Math.PI * cut * t) / (Math.PI * t);
+            const w = Math.abs(t) < half ? sinc * (0.5 + 0.5 * Math.cos(Math.PI * t / half)) : 0;
+            table[p * taps + k] = w;
+            sum += w;
+        }
+        for (let k = 0; k < taps; k++) table[p * taps + k] /= sum;
+    }
+    for (let i = 0; i < n; i++) {
+        const pos = i * down;
+        const first = Math.floor(pos / up) - half + 1;
+        const row = (pos % up) * taps;
+        const from = Math.max(0, -first);
+        const to = Math.min(taps, x.length - first);
+        let sum = 0;
+        for (let k = from; k < to; k++) sum += x[first + k] * table[row + k];
+        out[i] = toInt(sum);
+    }
+    return out;
+}
+
+// The sound the engine reads for one sentence: the speech with silence before and after, so the
+// mouth starts from and returns to the engine's closed shape.
+function mouthSound(wav) {
+    const samples = soundSamples(wav);
+    if (!samples || !samples.length) return null;
+    const before = MOUTH_PAD_BEFORE * MOUTH_STEP_SAMPLES;
+    const out = new Int16Array(before + samples.length + MOUTH_PAD_AFTER * MOUTH_STEP_SAMPLES);
+    out.set(samples, before);
+    return { bytes: new Uint8Array(out.buffer), steps: Math.ceil(out.length / MOUTH_STEP_SAMPLES), skip: MOUTH_PAD_BEFORE };
+}
+
+// The engine remembers the last sentence, and clearing its sound does not reset that: its two
+// speech layers carry on. Left alone, the sentence before changes how the next one starts (its
+// first second) by up to 12 on the engine's scale, even after a long silence. Zeroing that memory
+// gives exactly what a freshly loaded engine gives (checked bit for bit). (Its lip guard, which
+// averages every closed shape with the last open one, has a memory too, but the engine empties
+// that with the sound and sets it afresh with the next sound, so in this build it is already gone
+// here; it is cleared as well in case another build keeps it.) This is only done when the memory
+// is laid out as in this engine build; otherwise it is left alone, as before.
+const ENGINE_AT = 2440656;          // where the engine keeps its main object
+const GUARD_SHAPE_AT = 2440660;     // where its lip guard keeps the last open shape (12 numbers)
+function resetMouthMemory() {
+    try {
+        const buffer = Module.HEAPU8.buffer;
+        const u32 = new Uint32Array(buffer);
+        const i32 = new Int32Array(buffer);
+        const words = u32.length;
+        const engine = u32[ENGINE_AT >> 2];
+        if (!engine || engine & 3 || (engine >> 2) + 5 > words) return false;
+        const model = u32[(engine + 16) >> 2];
+        if (!model || model & 3 || (model >> 2) + 47 > words) return false;
+        const layers = [];
+        for (const at of [100, 144]) {
+            // A layer's memory: 2 x 192 numbers, described by an ncnn::Mat (data, refcount,
+            // elemsize, elempack, allocator, dims, w, h, d, c, cstep).
+            const m = (model + at) >> 2;
+            if (i32[m + 2] !== 4 || i32[m + 3] !== 1 || i32[m + 5] !== 3 || i32[m + 6] !== 192
+                || i32[m + 7] !== 1 || i32[m + 9] !== 2 || i32[m + 10] !== 192) return false;
+            const data = u32[m];
+            if (!data || data & 3 || (data >> 2) + 384 > words) return false;
+            layers.push(data >> 2);
+        }
+        const f32 = new Float32Array(buffer);
+        for (const at of layers) f32.fill(0, at, at + 384);
+        const begin = u32[GUARD_SHAPE_AT >> 2];
+        const end = u32[(GUARD_SHAPE_AT >> 2) + 1];
+        if (begin && end - begin === 48 && !(begin & 3) && (begin >> 2) + 12 <= words) {
+            f32.fill(0, begin >> 2, (begin >> 2) + 12);
+        }
+        return true;
+    } catch (e) {
+        return false;
+    }
 }
 
 function setEngineSound(bytes) {
@@ -266,6 +372,7 @@ async function readMouthTrack(wav, generation) {
     mouthBusy = true;
     try {
         Module._clearAudio();
+        mouthResetWorks = resetMouthMemory();
         setEngineSound(sound.bytes);
         const raw = new Float32Array(sound.steps * 6);
         for (let k = 0; k < sound.steps; k++) {
@@ -319,8 +426,15 @@ function mouthPlayLive(wav) {
     mouthTrack = null;
     mouthClock = null;
     if (typeof Module === 'undefined' || !Module._setAudioBuffer || !wav) return;
+    const sound = mouthSound(wav);
+    if (!sound) return;
     mouthLive = true;
-    if (!mouthBusy) setEngineSound(wav);
+    if (mouthBusy) return;
+    Module._clearAudio();
+    mouthResetWorks = resetMouthMemory();
+    setEngineSound(sound.bytes);
+    // Go through the silent lead-in now, so the mouth starts with the sound.
+    for (let k = 0; k < sound.skip; k++) engineStep();
 }
 
 function mouthStop() {
@@ -412,7 +526,7 @@ window.dhMouth = MOUTH_FROM_ENGINE ? null : {
     play: mouthPlay,
     playLive: mouthPlayLive,
     stop: mouthStop,
-    state: () => ({ live: mouthLive, playing: !!mouthTrack, broken: mouthBroken, shape: Array.from(mouthOut.subarray(0, 6)) }),
+    state: () => ({ live: mouthLive, playing: !!mouthTrack, broken: mouthBroken, reset: mouthResetWorks, shape: Array.from(mouthOut.subarray(0, 6)) }),
 };
 
 class VideoProcessor {
@@ -1641,10 +1755,195 @@ function pasteFace(index) {
     heap.set(facePixels.subarray(FACE_BYTES, FACE_BYTES * 2), imageDataPtr);
     heap.set(facePixels.subarray(0, FACE_BYTES), imageDataGlPtr);
     Module._processImage(imageDataPtr, model_size, model_size, imageDataGlPtr, index);
+    pasteResult(rect, facePixels);
+}
+
+// ==================================================
+// Face paste
+// The engine returns a 184x184 picture of the whole face box, but it only changes the mouth and
+// the parts the jaw moves; everywhere else it gives back the video resampled (about a third of a
+// pixel off, and for a smaller face box, scaled up and back down), which softens the skin.
+// So only the parts it really changes are pasted, with a soft edge: the mouth box, everything
+// its movement map moves by more than about a pixel, and the licence mark exactly as drawn.
+// Those parts stay pasted for a moment after they stop moving, so the edge does not flicker
+// while the avatar talks. Pasted parts replace the video instead of being drawn over it, so
+// see-through edges (hair against a removed background) are no longer drawn twice. The
+// licence mark is still drawn over the video exactly as before, so it looks the same.
+// ?paste=box pastes the whole box over the video, as before.
+const PASTE_WHOLE_BOX = PAGE_PARAMS.get('paste') === 'box';
+const PASTE_MOUTH = [36, 52, 148, 132];   // where the engine draws the new mouth (x from, y from, x to, y to)
+const PASTE_MARK = [98, 135, 165, 157];   // the licence mark plus a small margin, always pasted as drawn
+const PASTE_FEATHER = 6;                  // soft edge outside those two boxes, in pixels
+const PASTE_MOVE_FROM = 3;                // movement strength where pasting starts (about 1 pixel of movement)...
+const PASTE_MOVE_FULL = 7;                // ...and where it is complete (about 2.5 pixels)
+const PASTE_GROW = 2;                     // the moving area grows, then softens, by this many half-size pixels
+const PASTE_FADE = 0.05;                  // a part that stops moving goes back to the video over 20 frames
+const PASTE_HALF = model_size / 2;        // the movement map is worked out at half size
+const pasteNow = new Float32Array(PASTE_HALF * PASTE_HALF);
+const pasteTmp = new Float32Array(PASTE_HALF * PASTE_HALF);
+const pasteHold = new Float32Array(PASTE_HALF * PASTE_HALF);
+const pasteEdge = new Float32Array(model_size);
+const pasteUpFrom = new Int32Array(model_size);
+const pasteUpTo = new Int32Array(model_size);
+const pasteUpWeight = new Float32Array(model_size);
+let pasteFixed = null;          // mouth box and licence mark, full size, 0..255
+let pasteMark = null;           // licence mark alone, full size, 0..255
+let pasteMaskImage = null;      // how much of the video to take out, as alpha
+let pasteMaskCtx = null;
+let pasteHoldFor = null;        // the character data the held map belongs to
+
+function pasteSetup() {
+    for (let i = 0; i < model_size; i++) {
+        // The engine fades its movement out towards the box edge (face_fusion_mask: 16 levels
+        // per pixel of a 128-pixel picture, stretched to model_size).
+        pasteEdge[i] = Math.min(1, (16 / 255) * (128 / model_size) * Math.min(i + 0.5, model_size - 0.5 - i));
+        // For stretching the half-size map back to full size.
+        const at = Math.min(PASTE_HALF - 1, Math.max(0, (i + 0.5) / 2 - 0.5));
+        pasteUpFrom[i] = Math.floor(at);
+        pasteUpTo[i] = Math.min(PASTE_HALF - 1, pasteUpFrom[i] + 1);
+        pasteUpWeight[i] = at - pasteUpFrom[i];
+    }
+    pasteFixed = new Uint8ClampedArray(model_size * model_size);
+    pasteMark = new Uint8ClampedArray(model_size * model_size);
+    for (const box of [PASTE_MOUTH, PASTE_MARK]) {
+        for (let y = 0; y < model_size; y++) {
+            const dy = Math.max(box[1] - (y + 0.5), y + 0.5 - box[3], 0);
+            for (let x = 0; x < model_size; x++) {
+                const dx = Math.max(box[0] - (x + 0.5), x + 0.5 - box[2], 0);
+                const t = Math.min(1, Math.hypot(dx, dy) / PASTE_FEATHER);
+                const v = 255 * (1 - t * t * (3 - 2 * t));
+                const i = y * model_size + x;
+                pasteFixed[i] = Math.max(pasteFixed[i], v);
+                if (box === PASTE_MARK) pasteMark[i] = v;
+            }
+        }
+    }
+    pasteMaskImage = new ImageData(model_size, model_size);
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = model_size;
+    maskCanvas.height = model_size;
+    pasteMaskCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+}
+
+// How much of each half-size pixel the engine moves, from its face-mesh picture: red and green
+// 127.5 mean no movement and each level away moves the pixel about 0.72 pixel, faded towards
+// the box edge. Blue near 0 or 255 marks where the engine draws the inside of the mouth.
+function pasteMoving(gl) {
+    const n = PASTE_HALF;
+    const span = PASTE_MOVE_FULL - PASTE_MOVE_FROM;
+    for (let hy = 0; hy < n; hy++) {
+        for (let hx = 0; hx < n; hx++) {
+            let move = 0;
+            for (let k = 0; k < 4; k++) {
+                const x = 2 * hx + (k & 1);
+                const y = 2 * hy + (k >> 1);
+                const p = (y * model_size + x) * 4;
+                const b = gl[p + 2] * 2 - 255;
+                if (b > 229 || b < -229) {
+                    move = 255;
+                    break;
+                }
+                const r = Math.abs(gl[p] * 2 - 255);
+                const g = Math.abs(gl[p + 1] * 2 - 255);
+                const edge = pasteEdge[x] < pasteEdge[y] ? pasteEdge[x] : pasteEdge[y];
+                const m = (r > g ? r : g) * edge;
+                if (m > move) move = m;
+            }
+            const t = Math.min(1, Math.max(0, (move - PASTE_MOVE_FROM) / span));
+            pasteNow[hy * n + hx] = t * t * (3 - 2 * t);
+        }
+    }
+    pasteSpread(pasteNow, pasteTmp, 1, n, false);
+    pasteSpread(pasteTmp, pasteNow, n, 1, false);
+    pasteSpread(pasteNow, pasteTmp, 1, n, true);
+    pasteSpread(pasteTmp, pasteNow, n, 1, true);
+}
+
+// Along every row (step 1) or column (step PASTE_HALF): the largest value, or the average,
+// within PASTE_GROW.
+function pasteSpread(from, to, step, lineStep, average) {
+    const n = PASTE_HALF;
+    const r = PASTE_GROW;
+    for (let line = 0; line < n; line++) {
+        const base = line * lineStep;
+        for (let i = 0; i < n; i++) {
+            let v = 0;
+            const end = Math.min(n - 1, i + r);
+            for (let j = Math.max(0, i - r); j <= end; j++) {
+                const s = from[base + j * step];
+                if (average) v += s;
+                else if (s > v) v = s;
+            }
+            to[base + i * step] = average ? v / (2 * r + 1) : v;
+        }
+    }
+}
+
+// Paste the engine's picture (at imageDataPtr) into the frame; gl is its face-mesh input.
+function pasteResult(rect, gl) {
+    const start = performance.now();
     if (!faceImageData) faceImageData = new ImageData(model_size, model_size);
-    faceImageData.data.set(Module.HEAPU8.subarray(imageDataPtr, imageDataPtr + FACE_BYTES));
+    const out = faceImageData.data;
+    out.set(Module.HEAPU8.subarray(imageDataPtr, imageDataPtr + FACE_BYTES));
+    const width = rect[2] - rect[0];
+    const height = rect[3] - rect[1];
+    if (PASTE_WHOLE_BOX) {
+        resizedCtx.putImageData(faceImageData, 0, 0);
+        ctx_video.drawImage(resizedCanvas, 0, 0, model_size, model_size, rect[0], rect[1], width, height);
+        return;
+    }
+    if (!pasteFixed) pasteSetup();
+    if (pasteHoldFor !== dataSets) {
+        pasteHold.fill(0);
+        pasteHoldFor = dataSets;
+    }
+    pasteMoving(gl);
+    const n = PASTE_HALF;
+    const hold = pasteHold;
+    for (let i = 0; i < hold.length; i++) {
+        const held = hold[i] - PASTE_FADE;
+        hold[i] = pasteNow[i] > held ? pasteNow[i] : held;
+    }
+    const mask = pasteMaskImage.data;
+    let total = 0;
+    for (let y = 0; y < model_size; y++) {
+        const row0 = pasteUpFrom[y] * n;
+        const row1 = pasteUpTo[y] * n;
+        const wy = pasteUpWeight[y];
+        for (let x = 0; x < model_size; x++) {
+            const x0 = pasteUpFrom[x];
+            const x1 = pasteUpTo[x];
+            const wx = pasteUpWeight[x];
+            const top = hold[row0 + x0] + (hold[row0 + x1] - hold[row0 + x0]) * wx;
+            const bottom = hold[row1 + x0] + (hold[row1 + x1] - hold[row1 + x0]) * wx;
+            const i = y * model_size + x;
+            let m = (top + (bottom - top) * wy) * 255;
+            if (pasteFixed[i] > m) m = pasteFixed[i];
+            const a = i * 4 + 3;
+            const own = out[a];
+            const mark = pasteMark[i];
+            // Around the licence mark only as much video is taken out as the engine's picture
+            // covers, which is how drawing over the video works.
+            mask[a] = mark ? m * (255 - mark * (255 - own) / 255) / 255 : m;
+            out[a] = own * m / 255;
+            total += m;
+        }
+    }
     resizedCtx.putImageData(faceImageData, 0, 0);
-    ctx_video.drawImage(resizedCanvas, 0, 0, model_size, model_size, rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+    pasteMaskCtx.putImageData(pasteMaskImage, 0, 0);
+    try {
+        // Take out what gets replaced, then add the engine's picture in its place.
+        ctx_video.globalCompositeOperation = 'destination-out';
+        ctx_video.drawImage(pasteMaskCtx.canvas, 0, 0, model_size, model_size, rect[0], rect[1], width, height);
+        ctx_video.globalCompositeOperation = 'lighter';
+        ctx_video.drawImage(resizedCanvas, 0, 0, model_size, model_size, rect[0], rect[1], width, height);
+    } finally {
+        ctx_video.globalCompositeOperation = 'source-over';
+    }
+    const stats = window.dhStats;
+    stats.pasted = total / (255 * model_size * model_size);
+    const ms = performance.now() - start;
+    stats.pasteMs = stats.pasteMs ? stats.pasteMs * 0.9 + ms * 0.1 : ms;
 }
 
 function renderFrameGpu(now, roughFrame, mode) {
@@ -1783,9 +2082,5 @@ function processDataSet(currentDataSetIndex) {
     Module.HEAPU8.set(pixels_fbo, imageDataGlPtr);
 
     Module._processImage(imageDataPtr, model_size, model_size, imageDataGlPtr, currentDataSetIndex);
-    const result = Module.HEAPU8.subarray(imageDataPtr, imageDataPtr + imageData.data.length);
-    imageData.data.set(result);
-
-    resizedCtx.putImageData(imageData, 0, 0);
-    ctx_video.drawImage(resizedCanvas, 0, 0, model_size, model_size, rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+    pasteResult(rect, pixels_fbo);
 }
