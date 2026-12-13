@@ -79,8 +79,9 @@ window.dhStats = { mode: 'starting', fps: 0, workMs: 0, frames: 0, errors: 0, wa
 //   ?mouth=engine     the original behaviour: one engine step per drawn frame
 //   ?mouthgain=1.25   how much livelier the lips move than the engine's own numbers (0.5 to 2.5)
 //   ?mouthjaw=1.6     the same for how far the jaw opens (0.5 to 3)
-//   ?mouthsmooth=0.2  smoothing between steps (0 to 0.33)
-//   ?mouthlead=40     show the mouth this many milliseconds before the sound (-300 to 300)
+//   ?mouthsmooth=0.1  smoothing between steps (0 to 0.33)
+//   ?mouthlead=0      extra milliseconds to show the mouth before the sound (-300 to 300)
+//   ?mouthguard=0     switch off the soft limits on lip pressing and very wide openings
 function pageNumber(name, fallback, min, max) {
     const raw = PAGE_PARAMS.get(name);
     const value = raw === null || raw.trim() === '' ? NaN : Number(raw);
@@ -89,17 +90,36 @@ function pageNumber(name, fallback, min, max) {
 const MOUTH_FROM_ENGINE = PAGE_PARAMS.get('mouth') === 'engine';
 const MOUTH_GAIN = pageNumber('mouthgain', 1.25, 0.5, 2.5);
 const MOUTH_JAW = pageNumber('mouthjaw', 1.6, 0.5, 3);
-const MOUTH_SMOOTH = pageNumber('mouthsmooth', 0.2, 0, 0.33);
-const MOUTH_LEAD = pageNumber('mouthlead', 40, -300, 300) / 1000;
+// The engine's steps barely jitter (almost all of their movement is below 6 Hz), so a light touch
+// is enough; heavier smoothing flattens the quick lip moves of normal speech.
+const MOUTH_SMOOTH = pageNumber('mouthsmooth', 0.1, 0, 0.33);
+// On real speech the engine already moves the mouth 20 to 30 ms before the sound, as people do,
+// and each frame is timed for the moment it is on screen (see placeMouth), so no extra lead.
+const MOUTH_LEAD = pageNumber('mouthlead', 0, -300, 300) / 1000;
+const MOUTH_GUARD = PAGE_PARAMS.get('mouthguard') !== '0';
 const MOUTH_STEP = 0.04;            // seconds per engine step
 const MOUTH_STEP_BYTES = 1280;      // one step of 16 kHz mono 16-bit sound
-const MOUTH_PAD_STEPS = 5;          // silence added around each sentence so it starts and ends closed
+// Silence added before and after each sentence. The engine's memory of the last sentence takes
+// about a second of silence to fade (clearing the sound does not reset it), so a long lead-in
+// makes every sentence start the same way. It costs about 20 extra engine steps per sentence.
+const MOUTH_PAD_BEFORE = 25;
+const MOUTH_PAD_AFTER = 5;
 const MOUTH_JAW_RANGE = [-10, 34];  // past this the jaw shape breaks up (purple lips, odd teeth)
+// How open the lips are, from the six numbers (the gap measure of the original demo_mini.py):
+// lower is more open. The resting shape below scores about 8.5.
+const MOUTH_GAP = [-0.462745, -0.494118, -1.584314, -0.690196, 0.313725, 0.596078];
+// Soft limits, measured on rendered faces: pressing more than about 3 past rest thins and curls
+// the lips (the engine does this after every sentence and in pauses), and opening past about -30
+// looks like a yawn. Inside the limits nothing changes; past them the shape eases toward rest
+// and never goes beyond 6 more pressed or 40 more open than rest.
+const MOUTH_PRESS_SOFT = 2.5, MOUTH_PRESS_MAX = 6;
+const MOUTH_OPEN_SOFT = 36.5, MOUTH_OPEN_MAX = 48.5;
 const MOUTH_EASE = 0.09;            // seconds to ease into and out of a sentence
 // The closed mouth between sentences: what the engine itself settles on after real speech. (Its
 // answer to silence drifts with what it heard before, because clearing the sound does not reset
 // its memory, so a fixed shape is steadier.)
 const MOUTH_REST = [-0.17, 0.28, -5.96, -2.17, -1.73, -3.13];
+const MOUTH_REST_GAP = MOUTH_REST.reduce((sum, value, i) => sum + value * MOUTH_GAP[i], 0);
 
 const mouthOut = new Float32Array(12);    // the shape this frame is drawn with (only 0-5 are used)
 mouthOut.set(MOUTH_REST);
@@ -113,6 +133,7 @@ let mouthBusy = false;      // a track is being read, so the engine's sound stat
 let mouthBroken = false;    // reading tracks failed here; use the fallback from now on
 let mouthQueue = Promise.resolve();
 let mouthGeneration = 0;    // grows on stop(); reads asked for before it are dropped
+let mouthShowAt = 0;        // when the frame being made is expected on screen (performance.now() ms)
 
 // Give the page a turn between slices of work (timers are slowed down in background tabs).
 const mouthYield = (() => {
@@ -170,8 +191,8 @@ function wavInfo(bytes) {
     return null;
 }
 
-// The sound the engine reads for one sentence. 16 kHz speech (what the server sends) gets a short
-// silence before and after, so the mouth starts from and returns to the engine's closed shape.
+// The sound the engine reads for one sentence. 16 kHz speech (what the server sends) gets silence
+// before and after, so the mouth starts from and returns to the engine's closed shape.
 function mouthSound(wav) {
     const info = wavInfo(wav);
     if (!info || !info.length) return null;
@@ -180,11 +201,12 @@ function mouthSound(wav) {
         return { bytes: wav, steps: Math.ceil(seconds / MOUTH_STEP) + 3, skip: 0 };
     }
     const length = info.length & ~1;
-    const pad = MOUTH_PAD_STEPS * MOUTH_STEP_BYTES;
-    const out = new Uint8Array(44 + pad + length + pad);
-    writeWavHeader(new DataView(out.buffer), pad + length + pad);
-    out.set(wav.subarray(info.start, info.start + length), 44 + pad);
-    return { bytes: out, steps: Math.ceil((pad + length + pad) / MOUTH_STEP_BYTES), skip: MOUTH_PAD_STEPS };
+    const before = MOUTH_PAD_BEFORE * MOUTH_STEP_BYTES;
+    const after = MOUTH_PAD_AFTER * MOUTH_STEP_BYTES;
+    const out = new Uint8Array(44 + before + length + after);
+    writeWavHeader(new DataView(out.buffer), before + length + after);
+    out.set(wav.subarray(info.start, info.start + length), 44 + before);
+    return { bytes: out, steps: Math.ceil((before + length + after) / MOUTH_STEP_BYTES), skip: MOUTH_PAD_BEFORE };
 }
 
 function setEngineSound(bytes) {
@@ -202,6 +224,24 @@ function engineStep() {
 function shapeMouthValue(value, i, rest) {
     const shaped = rest[i] + (i === 2 ? MOUTH_JAW : MOUTH_GAIN) * (value - rest[i]);
     return i === 2 ? Math.min(MOUTH_JAW_RANGE[1], Math.max(MOUTH_JAW_RANGE[0], shaped)) : shaped;
+}
+
+// Unchanged up to `soft`, then bends smoothly and never passes `max`.
+function softLimit(d, soft, max) {
+    return d <= soft ? d : soft + (max - soft) * Math.tanh((d - soft) / (max - soft));
+}
+
+// Keep a shape inside the soft limits (see MOUTH_PRESS_SOFT). The whole difference from rest
+// shrinks by one factor, so the lips keep their shape and only press or open less.
+function guardMouth(target) {
+    let gap = 0;
+    for (let i = 0; i < 6; i++) gap += target[i] * MOUTH_GAP[i];
+    const d = gap - MOUTH_REST_GAP;
+    const limited = d > 0 ? softLimit(d, MOUTH_PRESS_SOFT, MOUTH_PRESS_MAX)
+        : -softLimit(-d, MOUTH_OPEN_SOFT, MOUTH_OPEN_MAX);
+    if (limited === d) return;
+    const s = limited / d;
+    for (let i = 0; i < 6; i++) target[i] = MOUTH_REST[i] + (target[i] - MOUTH_REST[i]) * s;
 }
 
 // Smooth each step with its neighbours (no delay), then make the movement livelier.
@@ -294,23 +334,33 @@ function mouthStop() {
     }
 }
 
-// The track's shape for the moment of the sentence being heard now.
+// The track's shape for the frame being made: the sentence as heard at the moment the frame is on
+// screen, plus half a video frame, because each frame stays up for a whole frame time.
 function placeMouth(target, rest) {
     let heard = null;
     try { heard = mouthClock ? mouthClock() : null; } catch (e) { heard = null; }
     if (heard === null || !Number.isFinite(heard)) return;
     const { frames, count } = mouthTrack;
-    const pos = (heard + MOUTH_LEAD) / MOUTH_STEP;
+    const ahead = Math.min(0.15, Math.max(0, (mouthShowAt - performance.now()) / 1000)) + 0.5 / VIDEO_FPS;
+    const pos = (heard + ahead + MOUTH_LEAD) / MOUTH_STEP;
     const last = count - 1;
     const easeSteps = MOUTH_EASE / MOUTH_STEP;
     if (pos <= 0) {
         const s = Math.max(0, 1 + pos / easeSteps);
         for (let i = 0; i < 6; i++) target[i] = rest[i] + (frames[i] - rest[i]) * s;
     } else if (pos < last) {
+        // A Catmull-Rom curve through the four steps around this moment. Video frames rarely land
+        // exactly on a step, and a straight line between two steps blunts quick lip moves (by
+        // about a quarter at 6 Hz, halfway between steps); the curve keeps about 90% of them.
         const k = Math.floor(pos);
         const f = pos - k;
-        const a = k * 6;
-        for (let i = 0; i < 6; i++) target[i] = frames[a + i] + (frames[a + 6 + i] - frames[a + i]) * f;
+        const a = Math.max(0, k - 1) * 6, b = k * 6, c = b + 6, d = Math.min(last, k + 2) * 6;
+        for (let i = 0; i < 6; i++) {
+            const p0 = frames[a + i], p1 = frames[b + i], p2 = frames[c + i], p3 = frames[d + i];
+            target[i] = p1 + 0.5 * f * (p2 - p0 + f * (2 * p0 - 5 * p1 + 4 * p2 - p3 + f * (3 * (p1 - p2) + p3 - p0)));
+        }
+        // The curve can overshoot a step a little; keep the jaw inside its safe range.
+        target[2] = Math.min(MOUTH_JAW_RANGE[1], Math.max(MOUTH_JAW_RANGE[0], target[2]));
     } else {
         const s = Math.min(1, (pos - last) / easeSteps);
         const a = last * 6;
@@ -330,9 +380,11 @@ function mouthValues() {
     }
     const rest = MOUTH_REST;
     const target = mouthTarget;
+    let fresh = true;
     if (mouthLive) {
         if (mouthBusy) {
             target.set(mouthOut.subarray(0, 6));
+            fresh = false;
         } else {
             const values = engineStep();
             for (let i = 0; i < 6; i++) target[i] = shapeMouthValue(values[i], i, rest);
@@ -341,6 +393,7 @@ function mouthValues() {
         for (let i = 0; i < 6; i++) target[i] = rest[i];
         if (mouthTrack) placeMouth(target, rest);
     }
+    if (MOUTH_GUARD && fresh) guardMouth(target);
     if (mouthFrom) {
         const f = (performance.now() - mouthFromAt) / (MOUTH_EASE * 1000);
         if (f >= 1) {
@@ -1216,6 +1269,15 @@ function gpuPathReady() {
     return ALLOW_GPU_PATH && !gpuPathBroken && CONFIG.chromaKeyEnabled && !!chromaKeyGl && !!chromaKeyProgram;
 }
 
+// When a frame started now will be on screen, for the lip timing: the browser's own estimate
+// when it gives one, and never before the first screen refresh after the usual work time.
+const SCREEN_FRAME_MS = 1000 / 60;
+function expectShowAt(now, expected) {
+    const work = window.dhStats.workMs || 0;
+    const afterWork = now + Math.ceil((work + 1) / SCREEN_FRAME_MS) * SCREEN_FRAME_MS;
+    return expected > 0 ? Math.max(expected, afterWork) : afterWork;
+}
+
 function processVideoFrames() {
     const generation = ++loopGeneration;
     if (frameCallbackVideo && frameCallbackHandle && frameCallbackVideo.cancelVideoFrameCallback) {
@@ -1256,6 +1318,7 @@ function startFrameCallbackLoop(generation) {
         frameCallbackHandle = video.requestVideoFrameCallback(onFrame);
         if (isPaused) return;
         try {
+            mouthShowAt = expectShowAt(performance.now(), metadata.expectedDisplayTime);
             renderFrameGpu(now, Math.round(metadata.mediaTime * VIDEO_FPS), 'video-frame');
             fastErrors = 0;
         } catch (error) {
@@ -1298,6 +1361,7 @@ function timerFrame(generation) {
         const deltaTime = currentTime - videoProcessor.lastFrameTime;
         if (deltaTime >= FRAME_INTERVAL) {
             videoProcessor.lastFrameTime = currentTime - (deltaTime % FRAME_INTERVAL);
+            mouthShowAt = expectShowAt(currentTime, 0);
             if (gpuPathReady()) {
                 try {
                     renderFrameGpu(currentTime, Math.floor(video.currentTime * VIDEO_FPS), 'gpu-timer');

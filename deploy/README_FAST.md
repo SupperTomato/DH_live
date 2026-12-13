@@ -123,17 +123,27 @@ Add them to the address, for example `https://<address>:8888/?fps=1&silence=900`
 | `mouth=engine` | the original lip movement: one engine step per drawn frame, no shaping |
 | `mouthgain=1.25` | how much livelier the lips move than the engine's own numbers (0.5 to 2.5) |
 | `mouthjaw=1.6` | the same for how far the jaw opens (0.5 to 3) |
-| `mouthsmooth=0.2` | smoothing between 40 ms mouth steps (0 to 0.33) |
-| `mouthlead=40` | shows the mouth this many milliseconds before the sound (-300 to 300) |
+| `mouthsmooth=0.1` | smoothing between 40 ms mouth steps (0 to 0.33) |
+| `mouthlead=0` | extra milliseconds to show the mouth before the sound, on top of its own timing (-300 to 300) |
+| `mouthguard=0` | switches off the soft limits on lip pressing and very wide openings |
 | `key=classic` | uses the original green-screen removal |
 | `bgblur=3` | how soft the room behind the character looks, in pixels (0 = sharp, up to 12) |
 | `sidefade=0.05` | how far a character cut off by the video's side fades out, as a share of its width (0 = hard edge, up to 0.2) |
 
 How the lips work: each sentence's whole mouth track is worked out as soon as its sound arrives
-(a few milliseconds), smoothed without delay, made livelier around the engine's closed-mouth
-shape, and then shown according to the sound the visitor actually hears (the sound card's own
-clock, including its delay). The mouth therefore stays in step on slow devices and when frames
-are dropped, which the original one-step-per-frame method could not do.
+(a few milliseconds), smoothed lightly without delay, made livelier around the engine's
+closed-mouth shape, and then shown according to the sound the visitor actually hears (the sound
+card's own clock, including its delay). Each video frame gets the shape for the moment it is on
+screen, read from a smooth curve through the 40 ms steps, so quick lip moves are not blunted.
+Soft limits stop the lips pressing together harder than at rest (the engine does that after every
+sentence) and stop yawn-like openings. The mouth therefore stays in step on slow devices and when
+frames are dropped, which the original one-step-per-frame method could not do.
+
+What the engine tests showed (two recorded replies, the engine run outside the browser):
+loudness barely changes its output (the same sentence 12 dB quieter gives almost the same mouth
+movement, correlation 0.99), its steps are smooth (almost all movement is below 6 Hz), and on real speech it moves
+the mouth 20 to 30 ms before the sound, which is natural. Its memory of the last sentence takes
+about a second of silence to fade, so every sentence gets a one-second silent lead-in.
 
 ## Settings
 
