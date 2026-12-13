@@ -111,6 +111,17 @@ Add them to the address, for example `https://<address>:8888/?fps=1&silence=900`
 | `rvfc=0` | uses a timer instead of `requestVideoFrameCallback` |
 | `gpu=0` | uses the original CPU drawing path |
 | `onepass=0` | makes the face engine's two input pictures in separate steps, as upstream does |
+| `mouth=engine` | the original lip movement: one engine step per drawn frame, no shaping |
+| `mouthgain=1.25` | how much livelier the lips move than the engine's own numbers (0.5 to 2.5) |
+| `mouthjaw=1.6` | the same for how far the jaw opens (0.5 to 3) |
+| `mouthsmooth=0.2` | smoothing between 40 ms mouth steps (0 to 0.33) |
+| `mouthlead=40` | shows the mouth this many milliseconds before the sound (-300 to 300) |
+
+How the lips work: each sentence's whole mouth track is worked out as soon as its sound arrives
+(a few milliseconds), smoothed without delay, made livelier around the engine's closed-mouth
+shape, and then shown according to the sound the visitor actually hears (the sound card's own
+clock, including its delay). The mouth therefore stays in step on slow devices and when frames
+are dropped, which the original one-step-per-frame method could not do.
 
 ## Settings
 

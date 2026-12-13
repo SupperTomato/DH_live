@@ -77,6 +77,8 @@ class Settings:
         fallback = env("DH_TTS_FALLBACK", "").strip()  # one voice, used when a voice fails
         self.tts_fallback = parse_voices(fallback, self.tts_model)[0] if fallback else None
         self.tts_rate = int(env("DH_TTS_RATE", "24000"))  # rate of the raw PCM the voice API returns
+        # also send the voice at its own quality for playback (the face still reads a 16 kHz copy)
+        self.voice_hq = env("DH_VOICE_HQ", "1").strip().lower() not in ("0", "false", "no", "off")
         prompt_file = env("DH_SYSTEM_PROMPT_FILE", "")
         if prompt_file and os.path.isfile(os.path.expanduser(prompt_file)):
             with open(os.path.expanduser(prompt_file), encoding="utf-8") as f:
@@ -152,10 +154,39 @@ def resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:
     return np.clip(np.round(y * 32767.0), -32768, 32767).astype("<i2")
 
 
-def to_face_wav(data: bytes, assumed_rate: int) -> bytes:
+def speech_wavs(data: bytes, assumed_rate: int, pause: float = 0.0, voice_copy: bool = True):
+    """(16 kHz WAV for the face engine, WAV at the voice's own rate or None). Both are trimmed of
+    dead air and end with `pause` seconds of silence, so they line up exactly."""
     x, rate = decode_audio(data, assumed_rate)
-    x = resample(trim_silence(x, rate), rate, FACE_RATE)
-    return wav_bytes(x, FACE_RATE)
+    x = trim_silence(x, rate)
+    if pause > 0 and x.size:
+        x = np.concatenate([x, np.zeros(int(rate * pause), dtype="<i2")])
+    face = wav_bytes(resample(x, rate, FACE_RATE), FACE_RATE)
+    voice = wav_bytes(x, rate) if voice_copy and rate != FACE_RATE and x.size else None
+    return face, voice
+
+
+def to_face_wav(data: bytes, assumed_rate: int) -> bytes:
+    return speech_wavs(data, assumed_rate, voice_copy=False)[0]
+
+
+_SENTENCE_END = set(".!?。！？…\n")
+_CLAUSE_END = set(",;:，、；：—")
+
+
+def pause_after(text: str) -> float:
+    """Seconds of silence after a spoken piece: a breath after a sentence, a beat after a comma.
+    (Every piece already ends with about 0.13 s of quiet from trimming.)"""
+    t = (text or "").rstrip()
+    while t and t[-1] in _CLOSERS:
+        t = t[:-1].rstrip()
+    if not t:
+        return 0.0
+    if t[-1] in _SENTENCE_END:
+        return 0.2
+    if t[-1] in _CLAUSE_END:
+        return 0.04
+    return 0.0
 
 
 # ---------------------------------------------------------------- text helpers
@@ -341,8 +372,9 @@ class CloudVoice:
             text = r.text
         return clean_transcript(text)
 
-    async def speak(self, text: str, voice_index: int = 0, fallback: bool = False) -> bytes:
-        """16 kHz WAV of the text, trimmed of dead air, ready for the face engine.
+    async def speak(self, text: str, voice_index: int = 0, fallback: bool = False, pause: float = 0.0):
+        """(16 kHz WAV for the face engine, WAV at the voice's own quality or None) of the text,
+        trimmed of dead air and followed by `pause` seconds of silence.
         With fallback=True it uses the backup voice (DH_TTS_FALLBACK) when there is one."""
         entry = self.s.voices[voice_index % len(self.s.voices)]
         if fallback and self.s.tts_fallback:
@@ -355,4 +387,5 @@ class CloudVoice:
         if r.status_code != 200:
             await self._fail("voice", r)
         rate = re.search(r"rate=(\d+)", r.headers.get("content-type", ""))
-        return to_face_wav(r.content, int(rate.group(1)) if rate else self.s.tts_rate)
+        return speech_wavs(r.content, int(rate.group(1)) if rate else self.s.tts_rate,
+                           pause=pause, voice_copy=self.s.voice_hq)

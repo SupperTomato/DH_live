@@ -47,7 +47,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from voiceapi.cloud import Chunker, CloudVoice, Settings, clean_for_speech  # noqa: E402
+from voiceapi.cloud import Chunker, CloudVoice, Settings, clean_for_speech, pause_after  # noqa: E402
 
 log = logging.getLogger("dh.server")
 mimetypes.add_type("application/wasm", ".wasm")
@@ -285,24 +285,26 @@ async def reply_stream(prompt: str, history, voice_index: int):
     limit = asyncio.Semaphore(TTS_PARALLEL)
     tasks: list[asyncio.Task] = []
 
-    async def speak(text: str) -> str:
+    async def speak(text: str) -> tuple[str, str]:
+        """(16 kHz WAV for the face, WAV at the voice's own quality or ""), both base64."""
         words = clean_for_speech(text)
         if not words:
-            return ""
+            return "", ""
         async with limit:
             for attempt in (1, 2):
                 try:
                     # the second try uses the backup voice when one is set
-                    wav = await cv.speak(words, voice_index, fallback=attempt == 2)
-                    return base64.b64encode(wav).decode("ascii")
+                    face, hq = await cv.speak(words, voice_index, fallback=attempt == 2, pause=pause_after(text))
+                    return (base64.b64encode(face).decode("ascii"),
+                            base64.b64encode(hq).decode("ascii") if hq else "")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
                     log.warning("voice failed (try %d) for %r: %s", attempt, words[:60], e)
                     if attempt == 2:
-                        return ""
+                        return "", ""
                     await asyncio.sleep(0.1)
-        return ""
+        return "", ""
 
     def submit(text: str):
         task = asyncio.create_task(speak(text))
@@ -341,14 +343,17 @@ async def reply_stream(prompt: str, history, voice_index: int):
             if item is None:
                 break
             text, task = item
-            audio = await task
+            audio, audio_hq = await task
             if chunks == 0:
                 marks["first_audio"] = time.perf_counter() - t0
             gap = " " if previous and not (_is_cjk(previous[-1]) or _is_cjk(text[0])) else ""
             previous = text
             chunks += 1
             chars += len(text)
-            yield json.dumps({"text": gap + text, "audio": audio, "endpoint": False}, ensure_ascii=False) + "\n"
+            line = {"text": gap + text, "audio": audio, "endpoint": False}
+            if audio_hq:
+                line["audio_hq"] = audio_hq   # what the visitor hears; "audio" drives the mouth
+            yield json.dumps(line, ensure_ascii=False) + "\n"
         yield json.dumps({"text": "", "audio": "", "endpoint": True}) + "\n"
     finally:
         producer.cancel()

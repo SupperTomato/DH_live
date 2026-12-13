@@ -83,6 +83,7 @@ let replyText = '';
 let replyDone = true;
 let playCtx = null;
 let playing = false;
+let waitingForMouth = false;   // the next sentence waits for its mouth track
 let currentSource = null;
 const playQueue = [];
 
@@ -470,11 +471,17 @@ function handleReplyLine(line) {
     if (data.text || data.audio) {
         let wav = null;
         let buffer = null;
+        let mouth = null;
         if (data.audio) {
+            // "audio" is the 16 kHz copy the face engine reads; "audio_hq" (when sent) is the
+            // same speech at the voice's own quality, which is what the visitor hears.
             wav = base64ToBytes(data.audio);
-            buffer = wavToAudioBuffer(wav);
+            const voice = data.audio_hq ? base64ToBytes(data.audio_hq) : null;
+            buffer = (voice && wavToAudioBuffer(voice)) || wavToAudioBuffer(wav);
+            const face = faceMouth();
+            if (face && buffer) mouth = face.read(wav);
         }
-        playQueue.push({ text: data.text || '', wav, buffer });
+        playQueue.push({ text: data.text || '', wav, buffer, mouth, track: undefined });
     }
     if (data.endpoint) replyDone = true;
     pump();
@@ -482,9 +489,23 @@ function handleReplyLine(line) {
 
 // Play queued sentences one after another; each sentence's text appears as it starts.
 function pump() {
-    if (playing) return;
+    if (playing || waitingForMouth) return;
     while (playQueue.length) {
-        const item = playQueue.shift();
+        const item = playQueue[0];
+        if (item.buffer && item.mouth && item.track === undefined) {
+            // The face is still working out this sentence's mouth movement (a few milliseconds).
+            waitingForMouth = true;
+            const myTurn = turn;
+            item.mouth
+                .then((track) => { item.track = track || null; }, () => { item.track = null; })
+                .then(() => {
+                    if (myTurn !== turn) return;
+                    waitingForMouth = false;
+                    pump();
+                });
+            return;
+        }
+        playQueue.shift();
         if (item.text) {
             replyText += item.text;
             showAiText(replyText);
@@ -500,13 +521,7 @@ function pump() {
 function startPlayback(item) {
     playing = true;
     setState('speaking');
-    const M = faceModule();
-    if (M && M._setAudioBuffer) {
-        const ptr = M._malloc(item.wav.byteLength);
-        M.HEAPU8.set(item.wav, ptr);
-        M._setAudioBuffer(ptr, item.wav.byteLength);
-        M._free(ptr);
-    }
+    const face = faceMouth();
     const source = playCtx.createBufferSource();
     source.buffer = item.buffer;
     source.connect(playCtx.destination);
@@ -517,7 +532,47 @@ function startPlayback(item) {
         pump();
     };
     currentSource = source;
-    source.start();
+    // Start a moment from now so the face knows exactly when the first sound is heard.
+    const startAt = playCtx.currentTime + 0.03;
+    source.start(startAt);
+    if (face && item.track) {
+        face.play(item.track, speechClock(playCtx, startAt));
+    } else if (face) {
+        face.playLive(item.wav);
+    } else {
+        const M = faceModule();
+        if (M && M._setAudioBuffer && item.wav) {
+            const ptr = M._malloc(item.wav.byteLength);
+            M.HEAPU8.set(item.wav, ptr);
+            M._setAudioBuffer(ptr, item.wav.byteLength);
+            M._free(ptr);
+        }
+    }
+}
+
+// Seconds of a sentence (started at startAt on ctx's clock) the visitor has heard so far, counting
+// the delay of the sound card and speakers; null while the sound is not running.
+function speechClock(ctx, startAt) {
+    return () => {
+        if (ctx.state !== 'running') return null;
+        const elapsed = ctx.currentTime - startAt;
+        let heard = elapsed - (ctx.outputLatency || ctx.baseLatency || 0);
+        if (ctx.getOutputTimestamp) {
+            const stamp = ctx.getOutputTimestamp();
+            if (stamp && stamp.contextTime > 0 && stamp.performanceTime > 0) {
+                heard = stamp.contextTime + (performance.now() - stamp.performanceTime) / 1000 - startAt;
+            }
+        }
+        return Math.min(elapsed + 0.05, Math.max(elapsed - 0.5, heard));
+    };
+}
+
+function faceMouth() {
+    try {
+        return window.parent.dhMouth || null;
+    } catch (e) {
+        return null;
+    }
 }
 
 function finishReply() {
@@ -543,7 +598,13 @@ function stopReply() {
         try { source.stop(); } catch (e) { /* already stopped */ }
     }
     playing = false;
-    try { faceModule()._clearAudio(); } catch (e) { /* face not ready */ }
+    waitingForMouth = false;
+    const face = faceMouth();
+    if (face) {
+        face.stop();
+    } else {
+        try { faceModule()._clearAudio(); } catch (e) { /* face not ready */ }
+    }
     if (replyText.trim()) {
         history.push({ role: 'assistant', content: replyText.trim() + ' …' });
         trimHistory();

@@ -52,6 +52,299 @@ let gpuPathBroken = false;   // the GPU path kept failing; use the original CPU 
 let fastErrors = 0;
 window.dhStats = { mode: 'starting', fps: 0, workMs: 0, frames: 0, errors: 0, waits: null };
 
+// ==================== Mouth movement ====================
+// The face engine turns speech into six mouth-shape numbers, one set per 40 ms step, but only
+// when it is called exactly once per step. On a slow or busy device the mouth then falls behind
+// the voice, and the raw numbers open the mouth very little and jump from step to step. So each
+// sentence's mouth track is worked out in full before it plays (a few milliseconds), smoothed,
+// made livelier, and shown in step with the sound the visitor actually hears.
+// Page options:
+//   ?mouth=engine     the original behaviour: one engine step per drawn frame
+//   ?mouthgain=1.25   how much livelier the lips move than the engine's own numbers (0.5 to 2.5)
+//   ?mouthjaw=1.6     the same for how far the jaw opens (0.5 to 3)
+//   ?mouthsmooth=0.2  smoothing between steps (0 to 0.33)
+//   ?mouthlead=40     show the mouth this many milliseconds before the sound (-300 to 300)
+function pageNumber(name, fallback, min, max) {
+    const raw = PAGE_PARAMS.get(name);
+    const value = raw === null || raw.trim() === '' ? NaN : Number(raw);
+    return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+const MOUTH_FROM_ENGINE = PAGE_PARAMS.get('mouth') === 'engine';
+const MOUTH_GAIN = pageNumber('mouthgain', 1.25, 0.5, 2.5);
+const MOUTH_JAW = pageNumber('mouthjaw', 1.6, 0.5, 3);
+const MOUTH_SMOOTH = pageNumber('mouthsmooth', 0.2, 0, 0.33);
+const MOUTH_LEAD = pageNumber('mouthlead', 40, -300, 300) / 1000;
+const MOUTH_STEP = 0.04;            // seconds per engine step
+const MOUTH_STEP_BYTES = 1280;      // one step of 16 kHz mono 16-bit sound
+const MOUTH_PAD_STEPS = 5;          // silence added around each sentence so it starts and ends closed
+const MOUTH_JAW_RANGE = [-10, 34];  // past this the jaw shape breaks up (purple lips, odd teeth)
+const MOUTH_EASE = 0.09;            // seconds to ease into and out of a sentence
+// The closed mouth between sentences: what the engine itself settles on after real speech. (Its
+// answer to silence drifts with what it heard before, because clearing the sound does not reset
+// its memory, so a fixed shape is steadier.)
+const MOUTH_REST = [-0.17, 0.28, -5.96, -2.17, -1.73, -3.13];
+
+const mouthOut = new Float32Array(12);    // the shape this frame is drawn with (only 0-5 are used)
+mouthOut.set(MOUTH_REST);
+const mouthTarget = new Float32Array(6);
+let mouthTrack = null;     // { frames: Float32Array(count * 6), count } for the sentence playing
+let mouthClock = null;      // returns the seconds of that sentence heard so far, or null
+let mouthFrom = null;       // shape to ease away from after a sentence starts or stops
+let mouthFromAt = 0;
+let mouthLive = false;      // fallback: the engine follows the sound one step per drawn frame
+let mouthBusy = false;      // a track is being read, so the engine's sound state is in use
+let mouthBroken = false;    // reading tracks failed here; use the fallback from now on
+let mouthQueue = Promise.resolve();
+let mouthGeneration = 0;    // grows on stop(); reads asked for before it are dropped
+
+// Give the page a turn between slices of work (timers are slowed down in background tabs).
+const mouthYield = (() => {
+    if (typeof MessageChannel === 'undefined') return () => new Promise((resolve) => setTimeout(resolve, 0));
+    const channel = new MessageChannel();
+    const waiting = [];
+    channel.port1.onmessage = () => {
+        const resolve = waiting.shift();
+        if (resolve) resolve();
+    };
+    return () => new Promise((resolve) => {
+        waiting.push(resolve);
+        channel.port2.postMessage(0);
+    });
+})();
+
+function writeWavHeader(view, dataBytes) {
+    view.setUint32(0, 0x52494646);              // 'RIFF'
+    view.setUint32(4, 36 + dataBytes, true);
+    view.setUint32(8, 0x57415645);              // 'WAVE'
+    view.setUint32(12, 0x666d7420);             // 'fmt '
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);                // plain PCM
+    view.setUint16(22, 1, true);                // mono
+    view.setUint32(24, 16000, true);
+    view.setUint32(28, 32000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    view.setUint32(36, 0x64617461);             // 'data'
+    view.setUint32(40, dataBytes, true);
+}
+
+// Where the sound sits in a WAV file, or null when it is not one.
+function wavInfo(bytes) {
+    if (!bytes || bytes.byteLength < 12) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.getUint32(0) !== 0x52494646 || view.getUint32(8) !== 0x57415645) return null;
+    const info = { format: 0, channels: 1, rate: 16000, bits: 16, start: 0, length: 0 };
+    let pos = 12;
+    while (pos + 8 <= bytes.byteLength) {
+        const id = view.getUint32(pos);
+        const size = view.getUint32(pos + 4, true);
+        if (id === 0x666d7420 && pos + 24 <= bytes.byteLength) {
+            info.format = view.getUint16(pos + 8, true);
+            info.channels = view.getUint16(pos + 10, true) || 1;
+            info.rate = view.getUint32(pos + 12, true) || 16000;
+            info.bits = view.getUint16(pos + 22, true) || 16;
+        } else if (id === 0x64617461) {
+            info.start = pos + 8;
+            info.length = Math.max(0, Math.min(size, bytes.byteLength - info.start));
+            return info;
+        }
+        pos += 8 + size + (size & 1);
+    }
+    return null;
+}
+
+// The sound the engine reads for one sentence. 16 kHz speech (what the server sends) gets a short
+// silence before and after, so the mouth starts from and returns to the engine's closed shape.
+function mouthSound(wav) {
+    const info = wavInfo(wav);
+    if (!info || !info.length) return null;
+    if (info.format !== 1 || info.channels !== 1 || info.rate !== 16000 || info.bits !== 16) {
+        const seconds = info.length / (info.rate * info.channels * info.bits / 8);
+        return { bytes: wav, steps: Math.ceil(seconds / MOUTH_STEP) + 3, skip: 0 };
+    }
+    const length = info.length & ~1;
+    const pad = MOUTH_PAD_STEPS * MOUTH_STEP_BYTES;
+    const out = new Uint8Array(44 + pad + length + pad);
+    writeWavHeader(new DataView(out.buffer), pad + length + pad);
+    out.set(wav.subarray(info.start, info.start + length), 44 + pad);
+    return { bytes: out, steps: Math.ceil((pad + length + pad) / MOUTH_STEP_BYTES), skip: MOUTH_PAD_STEPS };
+}
+
+function setEngineSound(bytes) {
+    const ptr = Module._malloc(bytes.byteLength);
+    Module.HEAPU8.set(bytes, ptr);
+    Module._setAudioBuffer(ptr, bytes.byteLength);
+    Module._free(ptr);
+}
+
+function engineStep() {
+    Module._updateBlendShape(bsPtr, 12 * 4);
+    return new Float32Array(Module.HEAPU8.buffer, bsPtr, 6);
+}
+
+function shapeMouthValue(value, i, rest) {
+    const shaped = rest[i] + (i === 2 ? MOUTH_JAW : MOUTH_GAIN) * (value - rest[i]);
+    return i === 2 ? Math.min(MOUTH_JAW_RANGE[1], Math.max(MOUTH_JAW_RANGE[0], shaped)) : shaped;
+}
+
+// Smooth each step with its neighbours (no delay), then make the movement livelier.
+function shapeMouthTrack(raw, count) {
+    const rest = MOUTH_REST;
+    const w = MOUTH_SMOOTH;
+    const frames = new Float32Array(count * 6);
+    for (let k = 0; k < count; k++) {
+        const a = Math.max(0, k - 1) * 6;
+        const b = k * 6;
+        const c = Math.min(count - 1, k + 1) * 6;
+        for (let i = 0; i < 6; i++) {
+            frames[b + i] = shapeMouthValue(w * raw[a + i] + (1 - 2 * w) * raw[b + i] + w * raw[c + i], i, rest);
+        }
+    }
+    return { frames, count };
+}
+
+async function readMouthTrack(wav, generation) {
+    const sound = mouthSound(wav);
+    if (!sound || sound.steps <= sound.skip) return null;
+    mouthBusy = true;
+    try {
+        Module._clearAudio();
+        setEngineSound(sound.bytes);
+        const raw = new Float32Array(sound.steps * 6);
+        for (let k = 0; k < sound.steps; k++) {
+            if (k && k % 50 === 0) {
+                await mouthYield();
+                if (generation !== mouthGeneration) return null;
+            }
+            raw.set(engineStep(), k * 6);
+        }
+        Module._clearAudio();
+        return shapeMouthTrack(raw.subarray(sound.skip * 6), sound.steps - sound.skip);
+    } finally {
+        mouthBusy = false;
+    }
+}
+
+// Work out a sentence's mouth track (16 kHz WAV bytes in, a promise of a track or null out).
+function mouthRead(wav) {
+    if (mouthBroken || typeof Module === 'undefined' || !Module._updateBlendShape || !bsPtr) {
+        return Promise.resolve(null);
+    }
+    const generation = mouthGeneration;
+    const job = mouthQueue
+        .then(() => (generation === mouthGeneration ? readMouthTrack(wav, generation) : null))
+        .catch((error) => {
+            mouthBusy = false;
+            mouthBroken = true;
+            console.warn('Could not work out the mouth track; following the sound step by step instead.', error);
+            return null;
+        });
+    mouthQueue = job;
+    return job;
+}
+
+function freezeMouth() {
+    mouthFrom = Float32Array.from(mouthOut.subarray(0, 6));
+    mouthFromAt = performance.now();
+}
+
+// Show a track; clock() returns the seconds of the sentence heard so far (or null).
+function mouthPlay(track, clock) {
+    freezeMouth();
+    mouthLive = false;
+    mouthTrack = track && track.count ? track : null;
+    mouthClock = typeof clock === 'function' ? clock : null;
+}
+
+// Fallback: hand the sound to the engine and let it follow one step per drawn frame, as before.
+function mouthPlayLive(wav) {
+    freezeMouth();
+    mouthTrack = null;
+    mouthClock = null;
+    if (typeof Module === 'undefined' || !Module._setAudioBuffer || !wav) return;
+    mouthLive = true;
+    if (!mouthBusy) setEngineSound(wav);
+}
+
+function mouthStop() {
+    mouthGeneration++;
+    freezeMouth();
+    mouthTrack = null;
+    mouthClock = null;
+    if (mouthLive) {
+        mouthLive = false;
+        try { Module._clearAudio(); } catch (e) { /* engine not ready */ }
+    }
+}
+
+// The track's shape for the moment of the sentence being heard now.
+function placeMouth(target, rest) {
+    let heard = null;
+    try { heard = mouthClock ? mouthClock() : null; } catch (e) { heard = null; }
+    if (heard === null || !Number.isFinite(heard)) return;
+    const { frames, count } = mouthTrack;
+    const pos = (heard + MOUTH_LEAD) / MOUTH_STEP;
+    const last = count - 1;
+    const easeSteps = MOUTH_EASE / MOUTH_STEP;
+    if (pos <= 0) {
+        const s = Math.max(0, 1 + pos / easeSteps);
+        for (let i = 0; i < 6; i++) target[i] = rest[i] + (frames[i] - rest[i]) * s;
+    } else if (pos < last) {
+        const k = Math.floor(pos);
+        const f = pos - k;
+        const a = k * 6;
+        for (let i = 0; i < 6; i++) target[i] = frames[a + i] + (frames[a + 6 + i] - frames[a + i]) * f;
+    } else {
+        const s = Math.min(1, (pos - last) / easeSteps);
+        const a = last * 6;
+        for (let i = 0; i < 6; i++) target[i] = frames[a + i] + (rest[i] - frames[a + i]) * s;
+        if (s >= 1) {
+            mouthTrack = null;
+            mouthClock = null;
+        }
+    }
+}
+
+// The mouth shape to draw this frame (12 numbers; the face shader uses the first six).
+function mouthValues() {
+    if (MOUTH_FROM_ENGINE) {
+        Module._updateBlendShape(bsPtr, 12 * 4);
+        return new Float32Array(Module.HEAPU8.buffer, bsPtr, 12);
+    }
+    const rest = MOUTH_REST;
+    const target = mouthTarget;
+    if (mouthLive) {
+        if (mouthBusy) {
+            target.set(mouthOut.subarray(0, 6));
+        } else {
+            const values = engineStep();
+            for (let i = 0; i < 6; i++) target[i] = shapeMouthValue(values[i], i, rest);
+        }
+    } else {
+        for (let i = 0; i < 6; i++) target[i] = rest[i];
+        if (mouthTrack) placeMouth(target, rest);
+    }
+    if (mouthFrom) {
+        const f = (performance.now() - mouthFromAt) / (MOUTH_EASE * 1000);
+        if (f >= 1) {
+            mouthFrom = null;
+        } else {
+            const s = f <= 0 ? 0 : f * f * (3 - 2 * f);
+            for (let i = 0; i < 6; i++) target[i] = mouthFrom[i] + (target[i] - mouthFrom[i]) * s;
+        }
+    }
+    mouthOut.set(target);
+    return mouthOut;
+}
+
+window.dhMouth = MOUTH_FROM_ENGINE ? null : {
+    read: mouthRead,
+    play: mouthPlay,
+    playLive: mouthPlayLive,
+    stop: mouthStop,
+    state: () => ({ live: mouthLive, playing: !!mouthTrack, broken: mouthBroken, shape: Array.from(mouthOut.subarray(0, 6)) }),
+};
+
 class VideoProcessor {
     constructor() {
         this.video = null;
@@ -1133,8 +1426,7 @@ function drawFaceInputs(index, width, height, bsArray) {
 // separate steps should be used for this frame.
 function faceInputsOnePass(roughFrame, mode, width, height) {
     try {
-        Module._updateBlendShape(bsPtr, 12 * 4);
-        const bsArray = new Float32Array(Module.HEAPU8.buffer, bsPtr, 12);
+        const bsArray = mouthValues();
         let frameIndex;
         let waits;
         if (mode === 'video-frame' && frameTimeTrusted) {
@@ -1299,8 +1591,7 @@ function processDataSet(currentDataSetIndex) {
     const rect = dataSet.rect;
     prepareDataSet(dataSet);
 
-    Module._updateBlendShape(bsPtr, 12 * 4);
-    const bsArray = new Float32Array(Module.HEAPU8.buffer, bsPtr, 12);
+    const bsArray = mouthValues();
 
     render(dataSet._matrix, dataSet._subPoints, bsArray);
     resizedCtx.clearRect(0, 0, model_size, model_size);
