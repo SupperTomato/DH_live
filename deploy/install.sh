@@ -94,9 +94,12 @@ systemctl --user daemon-reload
 systemctl --user enable --quiet "$UNIT"
 systemctl --user restart "$UNIT"
 
+check='import ssl, sys, urllib.request
+ctx = ssl.create_default_context(cafile=sys.argv[1])
+urllib.request.urlopen(sys.argv[2], context=ctx, timeout=2).read()'
 ok=0
 for _ in $(seq 1 30); do
-    if curl -fsS --cacert "$CONF/tls/ca.crt" "https://localhost:$PORT/api/health" >/dev/null 2>&1; then
+    if "$VENV/bin/python" -I -c "$check" "$CONF/tls/ca.crt" "https://localhost:$PORT/api/health" >/dev/null 2>&1; then
         ok=1
         break
     fi
