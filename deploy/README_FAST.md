@@ -15,8 +15,10 @@ Server (`web_demo/server_fast.py`, `web_demo/voiceapi/cloud.py`)
   "5 p.m. today") does not end a sentence, so the voice does not pause mid-sentence.
 - Early speech-to-text: when you pause briefly, the server already transcribes what you said,
   so the text is usually ready the moment your turn ends.
-- Silence is trimmed from each voice clip and the audio is resampled to the 16 kHz the face
-  engine wants.
+- Silence is trimmed from each voice clip, keeping 50 ms before the first loud sound (soft first
+  sounds such as "h", "f" and "s" start below the loudness test) and 110 ms after the last, with
+  8 ms fades at the cut ends so they cannot click. The audio is then resampled to the 16 kHz the
+  face engine wants.
 - The page remembers the conversation and sends recent turns with each question.
 - The 4.6 MB WebAssembly file and the scripts are sent gzip-compressed and revalidated, so
   reloads are instant and updates still show up.
@@ -52,6 +54,31 @@ Browser (`web_demo/static/js/`)
   answered about 60 ms sooner. Soft word endings right
   after speech count as talking (the Silero voice detector's own start and keep levels, 0.5
   and 0.35), so the quiet time is measured from where the words really stop.
+- Going on after a pause: if you talk again while the avatar is still preparing its answer (it
+  is silent then), the answer is dropped and what you said before and after the pause goes out
+  as one message, in one chat bubble. A cough does no harm: with no new words, the first part is
+  simply asked again. With `bargein=1`, talking while it prepares carries on in the same way
+  instead of interrupting; talking while it speaks still interrupts.
+- The last 320 ms before your speech starts are always sent along, also when you answer right as
+  the avatar stops talking, so your first syllable is not cut off. The browser's echo
+  cancellation keeps the avatar's own voice out of it.
+- The lip engine starts every sentence fresh. Clearing its sound never cleared its memory of the
+  sentence before, which changed how the next sentence started by up to 12 on its own scale
+  (about a quarter of the jaw's range), even after six seconds of silence. The page now wipes
+  that memory before each sentence, which gives exactly what a freshly loaded engine gives
+  (checked bit for bit). The engine also gets only the sound now, not the WAV file's header,
+  which it read as sound and which moved the lips by about 10. Sound at other rates (22, 24 or
+  48 kHz, stereo, 24-bit or floating point) is converted to 16 kHz in the page with a filter
+  shaped like the server's (soxr), which keeps the top of the speech band that the engine relies
+  on.
+- A sharper face: the face engine redraws the whole face box, but outside the mouth and the
+  parts the jaw moves it only gives back a slightly blurred copy of the video (for a smaller face
+  box, scaled up and back down). The page now pastes only what the engine really changes,
+  following the engine's own movement map with a soft edge, so the nose, eyes, skin and hair keep
+  the video's full detail while the chin and jaw still move freely. The MatesX mark is drawn
+  exactly as before. Pasted parts fade back to the video over 20 frames after they stop moving,
+  so the edge does not flicker. It costs under 1 ms per frame; `paste=box` goes back to pasting
+  the whole box.
 - Reply audio is parsed directly instead of through `decodeAudioData`, which is slow on
   some phones.
 - Green-screen removal made for the pure green the character tool lays the person over: it
@@ -130,6 +157,7 @@ Add them to the address, for example `https://<address>:8888/?fps=1&silence=900`
 | `rvfc=0` | uses a timer instead of `requestVideoFrameCallback` |
 | `gpu=0` | uses the original CPU drawing path |
 | `onepass=0` | makes the face engine's two input pictures in separate steps, as upstream does |
+| `paste=box` | pastes the face engine's whole face box over the video, as upstream does, instead of only the parts it changes |
 | `mouth=engine` | the original lip movement: one engine step per drawn frame, no shaping |
 | `mouthgain=1.25` | how much livelier the lips move than the engine's own numbers (0.5 to 2.5) |
 | `mouthjaw=1.6` | the same for how far the jaw opens (0.5 to 3) |
@@ -152,8 +180,15 @@ frames are dropped, which the original one-step-per-frame method could not do.
 What the engine tests showed (two recorded replies, the engine run outside the browser):
 loudness barely changes its output (the same sentence 12 dB quieter gives almost the same mouth
 movement, correlation 0.99), its steps are smooth (almost all movement is below 6 Hz), and on real speech it moves
-the mouth 20 to 30 ms before the sound, which is natural. Its memory of the last sentence takes
-about a second of silence to fade, so every sentence gets a one-second silent lead-in.
+the mouth 20 to 30 ms before the sound, which is natural. Its memory of the last sentence does
+not fade on its own (it was still there after six seconds of silence), so the page wipes it
+before every sentence and then gives the engine a one-second silent lead-in to settle from, the
+same way each time. It relies on the top of the speech band: cutting everything above 7.4 kHz
+moves the mouth by up to 5 on its scale. Its built-in lip guard is simple: whenever the raw
+shape is a closed or nearly closed mouth, it shows the average of that shape and the last open
+one instead. That softens closures such as "p", "b" and "m", and switching it on and off makes
+the biggest single-step jumps (about 45 on the engine's scale, against 25 to 32 without it). A
+gradual version did not clearly help, so it is left as the engine does it.
 
 ## Settings
 

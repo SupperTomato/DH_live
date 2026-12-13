@@ -17,6 +17,12 @@
 // text). Text that ends a sentence (".", "?" or "!") ends the turn as soon as it arrives; text that
 // stops on a word people rarely finish on, or on a comma, waits for the longer hold time; anything
 // else ends the turn after the normal silence time.
+//
+// Going on after a pause: if they talk again while the avatar is still preparing its answer (it is
+// silent then), they had not finished. The answer is dropped, the recording carries on, and what
+// they said before is sent together with the rest as one message. The sound just before speech
+// starts is always sent first, also when they answer right as the avatar stops, so no first
+// syllable is lost.
 'use strict';
 
 function readParam(name, fallback) {
@@ -46,6 +52,8 @@ const SOFT_MAX_MS = 320;
 const BARGE_SCORE = 0.7;
 const BARGE_CHUNKS = 3;
 const MIN_VOICED_CHUNKS = 3;               // shorter sounds (a click, a cough) are ignored
+const PRE_ROLL = 5;                        // chunks kept from before speech starts and sent first (320 ms)
+const MORE_KEEP = 47;                      // chunks kept while the avatar prepares its answer (3 s)
 const MAX_TURN_MS = 30000;
 const HISTORY_SEND = 12;
 const HISTORY_KEEP = 40;
@@ -82,7 +90,9 @@ let awaitingTranscript = false;
 let pendingTranscript = '';
 
 // the current turn
-let recent = [];               // the last few quiet chunks, sent first so no syllable is lost
+let recent = [];               // the last few chunks before speech, sent first so no syllable is lost
+let carried = '';              // what they said before going on after a pause, sent with the rest
+let moreRun = 0;               // speech chunks in a row while the avatar prepares its answer
 let voicedChunks = 0;
 let silentMs = 0;
 let softMs = 0;                // soft sound since the last clear speech
@@ -106,6 +116,7 @@ let currentSource = null;
 const playQueue = [];
 
 let userBubble = null;
+let lastUserBubble = null;     // their last finished message on screen
 let aiBubble = null;
 
 // ---------------------------------------------------------------- user interface
@@ -141,6 +152,7 @@ function setTextMode() {
         if (state === 'recording') wsSend('reset');
         stopMic();
         if (state === 'listening' || state === 'recording') setState('idle');
+        keepCarried();
     }
     textInput.focus();
 }
@@ -164,7 +176,10 @@ function showUserText(text, preview) {
     if (!userBubble || !userBubble.isConnected) userBubble = addBubble('user');
     userBubble.textContent = text;
     userBubble.classList.toggle('preview', preview);
-    if (!preview) userBubble = null;
+    if (!preview) {
+        lastUserBubble = userBubble;
+        userBubble = null;
+    }
     scrollChat();
 }
 
@@ -235,14 +250,16 @@ function stopMic() {
     micOn = false;
     recorder.stop();
     recent = [];
+    moreRun = 0;
 }
 
-function remember(pcm) {
+function remember(pcm, keep = PRE_ROLL) {
     recent.push(pcm);
-    if (recent.length > 3) recent.shift();
+    while (recent.length > keep) recent.shift();
 }
 
-// Highest speech probability over both 32 ms halves of a chunk (the detector takes 512 samples).
+// Highest speech probability over both 32 ms halves of a chunk (the detector takes 512 samples of
+// 16 kHz sound; its second number is the sample rate, and only 8000 would change how it reads).
 function speechScore(pcm) {
     const M = faceModule();
     if (!M || !M._getAudioVad) return 0;
@@ -250,7 +267,7 @@ function speechScore(pcm) {
     let best = 0;
     for (let offset = 0; offset + 512 <= pcm.length; offset += 512) {
         M.HEAPU8.set(new Uint8Array(pcm.buffer, pcm.byteOffset + offset * 2, 1024), vadPtr);
-        const score = M._getAudioVad(vadPtr, 1024);
+        const score = M._getAudioVad(vadPtr, 16000);
         if (score > best) best = score;
     }
     return best;
@@ -260,24 +277,32 @@ function onMicChunk(pcm) {
     if (!micOn) return;
     if (state === 'listening' || state === 'recording') {
         listen(pcm);
-    } else if (BARGE_IN && (state === 'speaking' || (state === 'thinking' && !awaitingTranscript))) {
+    } else if (state === 'thinking') {
+        watchForMore(pcm);
+    } else if (BARGE_IN && state === 'speaking') {
         watchForInterruption(pcm);
+    } else {
+        remember(pcm);      // for an answer that starts right as the avatar stops
     }
 }
 
-function beginRecording(voiced) {
+// Start recording a turn. Speech-to-text first hears the last `keep` chunks from before it: the
+// usual 320 ms, or everything kept while the avatar prepared its answer when they went on.
+function beginRecording(voiced, keep = PRE_ROLL) {
+    const before = recent.slice(-keep);
+    recent = [];
     setState('recording');
+    moreRun = 0;
     voicedChunks = voiced;
     silentMs = 0;
     softMs = 0;
-    turnMs = recent.length * CHUNK_MS;
+    turnMs = before.length * CHUNK_MS;
     paused = false;
     early = null;
     pendingTranscript = '';
     userBubble = null;
     wsSend('reset');
-    for (const chunk of recent) wsSend(chunk.buffer);
-    recent = [];
+    for (const chunk of before) wsSend(chunk.buffer);
 }
 
 function listen(pcm) {
@@ -375,14 +400,59 @@ function turnSense(text) {
 }
 
 function endTurn() {
+    moreRun = 0;
     if (voicedChunks < MIN_VOICED_CHUNKS) {
         wsSend('reset');
-        setState('listening');
+        if (carried) sendTextMessage('', true);
+        else setState('listening');
         return;
     }
     wsSend('vad');
     awaitingTranscript = true;
     setState('thinking');
+}
+
+// While the avatar prepares its answer it is silent, so speech now means they had not finished.
+// Once they have clearly gone on (a few speech chunks in a row), the answer is dropped and the
+// recording carries on. While their text is still on its way this waits for it (see onTranscript).
+function watchForMore(pcm) {
+    remember(pcm, MORE_KEEP);
+    if (moreRun < MIN_VOICED_CHUNKS) moreRun = speechScore(pcm) > SPEECH_SCORE ? moreRun + 1 : 0;
+    if (moreRun < MIN_VOICED_CHUNKS || awaitingTranscript || replyText) return;
+    const last = history[history.length - 1];
+    if (last && last.role === 'user') {
+        history.pop();
+        carried = joinSpeech(carried, last.content);
+    }
+    stopReply();
+    goOnRecording();
+}
+
+// Record what they add; their earlier words stay on screen as the start of the same message.
+function goOnRecording() {
+    beginRecording(MIN_VOICED_CHUNKS, MORE_KEEP);
+    if (!carried) return;
+    if (lastUserBubble && lastUserBubble.isConnected) userBubble = lastUserBubble;
+    showUserText(carried, true);
+}
+
+// Two pieces of speech-to-text as one: with a space, except between Chinese, Japanese or Korean.
+function joinSpeech(a, b) {
+    a = (a || '').trim();
+    b = (b || '').trim();
+    if (!a || !b) return a || b;
+    const cjk = /[　-鿿가-힯＀-￯]/;
+    return cjk.test(a[a.length - 1]) || cjk.test(b[0]) ? a + b : a + ' ' + b;
+}
+
+// What they have said in this message so far, with the words from before a pause.
+function heard(text) {
+    return joinSpeech(carried, text);
+}
+
+// When the microphone stops while they were going on, what they said before is still answered.
+function keepCarried() {
+    if (carried) sendTextMessage('', true);
 }
 
 function watchForInterruption(pcm) {
@@ -410,11 +480,16 @@ function connectSocket() {
         ws = null;
         if (awaitingTranscript) {
             awaitingTranscript = false;
-            dropUserPreview();
             showNotice('Lost the connection for a moment. Please say that again.');
-            setState(micOn ? 'listening' : 'idle');
+            if (carried) {
+                sendTextMessage('', true);
+            } else {
+                dropUserPreview();
+                setState(micOn ? 'listening' : 'idle');
+            }
         } else if (state === 'recording') {
             setState('listening');
+            keepCarried();
         }
     };
     ws = socket;
@@ -442,11 +517,16 @@ function onTranscript(event) {
         awaitingTranscript = false;
         const text = pendingTranscript.trim();
         pendingTranscript = '';
-        if (text) {
+        if (data.error && !text) showNotice('Speech recognition did not answer. Please try again.');
+        if (moreRun >= MIN_VOICED_CHUNKS && state === 'thinking' && micOn) {
+            // They went on talking before this text came back: keep it and record the rest.
+            dropUserPreview();
+            carried = joinSpeech(carried, text);
+            goOnRecording();
+        } else if (text || carried) {
             sendTextMessage(text, true);
         } else {
             dropUserPreview();
-            if (data.error) showNotice('Speech recognition did not answer. Please try again.');
             setState(micOn && isVoiceMode ? 'listening' : 'idle');
         }
         return;
@@ -455,11 +535,11 @@ function onTranscript(event) {
         // The early text of a pause (empty when nothing was heard). Only the current pause counts:
         // if they went on talking, a newer pause will ask again.
         if (state !== 'recording' || !paused || String(data.early) !== String(pauseTag)) {
-            if (data.text && awaitingTranscript) showUserText(data.text, true);
+            if (data.text && awaitingTranscript) showUserText(heard(data.text), true);
             return;
         }
         early = { text: data.text || '', failed: !!data.failed };
-        if (early.text) showUserText(early.text, true);
+        if (early.text) showUserText(heard(early.text), true);
         if (turnIsOver()) endTurn();
         return;
     }
@@ -467,9 +547,9 @@ function onTranscript(event) {
     if (data.finished) {
         if (!awaitingTranscript) return;
         pendingTranscript = data.text;
-        showUserText(data.text, false);
+        showUserText(heard(data.text), false);
     } else if (state === 'recording' || awaitingTranscript) {
-        showUserText(data.text, true);
+        showUserText(heard(data.text), true);
     }
 }
 
@@ -488,12 +568,15 @@ function trimHistory() {
 }
 
 async function sendTextMessage(text, fromVoice) {
-    text = (text || '').trim();
+    text = joinSpeech(carried, text);
+    carried = '';
     if (!text) return;
     stopReply();
     if (!fromVoice) {
         dropUserPreview();
         showUserText(text, false);
+    } else if (userBubble) {
+        showUserText(text, false);      // their earlier words, still shown as unfinished
     }
     const myTurn = ++turn;
     ensurePlayback();
@@ -674,7 +757,6 @@ function finishReply() {
     trimHistory();
     replyText = '';
     setSendIcon('send');
-    recent = [];
     setState(micOn && isVoiceMode ? 'listening' : 'idle');
 }
 
@@ -765,10 +847,22 @@ voiceInputArea.addEventListener('click', async (event) => {
         if (state === 'recording') wsSend('reset');
         stopMic();
         setState('idle');
+        keepCarried();
     } else {
         awaitingTranscript = false;
         stopReply();
-        dropUserPreview();
+        if (carried) {
+            // The tap also stops what they were adding; their earlier words stay, unanswered.
+            if (!userBubble && lastUserBubble && lastUserBubble.isConnected) userBubble = lastUserBubble;
+            history.push({ role: 'user', content: carried });
+            trimHistory();
+            showUserText(carried, false);
+            carried = '';
+        } else {
+            dropUserPreview();
+        }
+        recent = [];
+        moreRun = 0;
         if (!micOn) await startMic();
         setState(micOn ? 'listening' : 'idle');
     }
