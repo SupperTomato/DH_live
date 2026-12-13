@@ -173,7 +173,9 @@ async def ca_cert():
 async def asr_socket(ws: WebSocket, samplerate: int = 16000):
     """The page streams 16-bit mono PCM while someone talks, plus short text commands:
     "pause" (they paused: transcribe early), "resume" (they went on), "reset" (drop the audio)
-    and "vad" (their turn ended: send the final text, then an idx -1 marker)."""
+    and "vad" (their turn ended: send the final text, then an idx -1 marker).
+    A numbered pause ("pause 7") always hears back, tagged {"early": "7"}, even when nothing was
+    heard or the early pass failed, so the page can judge from the words whether the turn is over."""
     await ws.accept()
     cv = voice()
     rate = samplerate if 8000 <= samplerate <= 48000 else 16000
@@ -186,7 +188,7 @@ async def asr_socket(ws: WebSocket, samplerate: int = 16000):
         async with send_lock:
             await ws.send_text(json.dumps(obj, ensure_ascii=False))
 
-    async def transcribe_early(audio: bytes, seg: int):
+    async def transcribe_early(audio: bytes, seg: int, tag: str):
         """Text of the turn so far, or None when the early pass failed."""
         t = time.perf_counter()
         try:
@@ -195,11 +197,17 @@ async def asr_socket(ws: WebSocket, samplerate: int = 16000):
             raise
         except Exception as e:
             log.warning("early speech-to-text failed: %s", e)
-            return None
-        log.info("speech-to-text (early) %.2fs for %.1fs of audio", time.perf_counter() - t, len(audio) / (2 * rate))
-        if text and state["seg"] == seg:
+            text = None
+        else:
+            log.info("speech-to-text (early) %.2fs for %.1fs of audio", time.perf_counter() - t, len(audio) / (2 * rate))
+        if state["seg"] == seg and (text or tag):
+            reply = {"text": text or "", "finished": False, "idx": seg}
+            if tag:
+                reply["early"] = tag
+                if text is None:
+                    reply["failed"] = True
             with contextlib.suppress(Exception):
-                await send({"text": text, "finished": False, "idx": seg})
+                await send(reply)
         return text
 
     def drop_early():
@@ -217,11 +225,14 @@ async def asr_socket(ws: WebSocket, samplerate: int = 16000):
                 if len(buf) + len(data) <= max_bytes:
                     buf.extend(data)
                 continue
-            cmd = (msg.get("text") or "").strip()
+            cmd, _, arg = (msg.get("text") or "").strip().partition(" ")
             if cmd == "pause":
                 drop_early()
+                tag = arg.strip()[:16]
                 if len(buf) >= MIN_SPEECH_BYTES:
-                    state["spec"] = asyncio.create_task(transcribe_early(bytes(buf), state["seg"]))
+                    state["spec"] = asyncio.create_task(transcribe_early(bytes(buf), state["seg"], tag))
+                elif tag:
+                    await send({"text": "", "finished": False, "idx": state["seg"], "early": tag})
             elif cmd == "resume":
                 drop_early()
             elif cmd == "reset":

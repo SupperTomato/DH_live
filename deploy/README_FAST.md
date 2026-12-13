@@ -43,6 +43,15 @@ Browser (`web_demo/static/js/`)
 - The microphone is read in an AudioWorklet at 16 kHz (the old ScriptProcessor is gone),
   with pause detection, an optional barge-in (talk over the avatar to stop it) and typed
   questions.
+- Your turn ends by what you said, not only by silence. After a short pause the server
+  transcribes what you said so far; if it ends a sentence or a question the avatar answers
+  at once, and if it stops on a word people rarely finish on ("and", "the", "because", "um",
+  a comma) the page waits up to 1.5 s for you to go on instead of cutting you off at 0.7 s.
+  On a test with recorded speech and the speech-to-text's usual 0.3 s answer time, a
+  one-second thinking pause after "going to the" no longer ended the turn, and questions were
+  answered about 60 ms sooner. Soft word endings right
+  after speech count as talking (the Silero voice detector's own start and keep levels, 0.5
+  and 0.35), so the quiet time is measured from where the words really stop.
 - Reply audio is parsed directly instead of through `decodeAudioData`, which is slow on
   some phones.
 - Green-screen removal made for the pure green the character tool lays the person over: it
@@ -115,7 +124,8 @@ Add them to the address, for example `https://<address>:8888/?fps=1&silence=900`
 |---|---|
 | `fps=1` | shows frames per second, the work time per frame and the drawing mode |
 | `silence=700` | quiet time in milliseconds that ends your turn (300 to 3000) |
-| `early=0` | switches off early speech-to-text during short pauses |
+| `hold=1500` | quiet time that ends your turn when you stop mid-sentence (the silence time to 4000; 0 switches it off) |
+| `early=0` | switches off early speech-to-text during short pauses, and with it the mid-sentence hold |
 | `bargein=1` | lets you interrupt the avatar by talking (use headphones) |
 | `rvfc=0` | uses a timer instead of `requestVideoFrameCallback` |
 | `gpu=0` | uses the original CPU drawing path |

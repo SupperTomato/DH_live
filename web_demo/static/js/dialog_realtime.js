@@ -8,8 +8,15 @@
 //
 // Page options (add to the address, for example ?silence=900):
 //   silence=700   quiet time in ms that ends your turn (300 to 3000)
-//   early=0       switch off early speech-to-text during short pauses
+//   hold=1500     quiet time in ms that ends your turn when you stop mid-sentence, after words such
+//                 as "and", "the", "because" or "um" (the silence time to 4000; 0 switches it off)
+//   early=0       switch off early speech-to-text during short pauses (and with it the hold)
 //   bargein=1     let you interrupt the avatar by talking (use headphones)
+//
+// How a turn ends: after a short pause the server already transcribes what was said (the "early"
+// text). Text that ends a sentence (".", "?" or "!") ends the turn as soon as it arrives; text that
+// stops on a word people rarely finish on, or on a comma, waits for the longer hold time; anything
+// else ends the turn after the normal silence time.
 'use strict';
 
 function readParam(name, fallback) {
@@ -25,9 +32,17 @@ function readParam(name, fallback) {
 const CHUNK_MS = 64;                       // the recorder hands over 1024 samples at 16 kHz
 const SILENCE_MS = Math.min(3000, Math.max(300, parseInt(readParam('silence', '700'), 10) || 700));
 const PAUSE_MS = Math.min(320, SILENCE_MS - 192);
+const HOLD_MS = (() => {
+    const value = parseInt(readParam('hold', '1500'), 10);
+    if (Number.isNaN(value)) return Math.max(SILENCE_MS, 1500);
+    return value <= 0 ? SILENCE_MS : Math.min(4000, Math.max(SILENCE_MS, value));
+})();
+const EARLY_WAIT_MS = 600;                 // longest extra wait for the early text before the turn ends anyway
 const EARLY_STT = readParam('early', '1') !== '0';
 const BARGE_IN = readParam('bargein', '0') === '1';
-const SPEECH_SCORE = 0.5;
+const SPEECH_SCORE = 0.5;                  // a chunk this likely to be speech starts a turn...
+const SPEECH_KEEP = 0.35;                  // ...and right after speech, this much still counts (Silero's own gap)
+const SOFT_MAX_MS = 320;
 const BARGE_SCORE = 0.7;
 const BARGE_CHUNKS = 3;
 const MIN_VOICED_CHUNKS = 3;               // shorter sounds (a click, a cough) are ignored
@@ -70,8 +85,11 @@ let pendingTranscript = '';
 let recent = [];               // the last few quiet chunks, sent first so no syllable is lost
 let voicedChunks = 0;
 let silentMs = 0;
+let softMs = 0;                // soft sound since the last clear speech
 let turnMs = 0;
 let paused = false;
+let pauseTag = 0;              // numbers each early speech-to-text request
+let early = null;              // the early text for the current pause once it arrives: {text, failed}
 let bargeRun = 0;
 let vadPtr = 0;
 
@@ -251,8 +269,10 @@ function beginRecording(voiced) {
     setState('recording');
     voicedChunks = voiced;
     silentMs = 0;
+    softMs = 0;
     turnMs = recent.length * CHUNK_MS;
     paused = false;
+    early = null;
     pendingTranscript = '';
     userBubble = null;
     wsSend('reset');
@@ -261,9 +281,9 @@ function beginRecording(voiced) {
 }
 
 function listen(pcm) {
-    const voiced = speechScore(pcm) > SPEECH_SCORE;
+    const score = speechScore(pcm);
     if (state === 'listening') {
-        if (!voiced) {
+        if (score <= SPEECH_SCORE) {
             remember(pcm);
             return;
         }
@@ -271,25 +291,87 @@ function listen(pcm) {
     }
     wsSend(pcm.buffer);
     turnMs += CHUNK_MS;
-    if (voiced) {
+    if (score > SPEECH_SCORE) {
         voicedChunks++;
         silentMs = 0;
+        softMs = 0;
         if (paused) {
             wsSend('resume');
             paused = false;
+            early = null;
         }
+    } else if (score > SPEECH_KEEP && silentMs === 0 && softMs < SOFT_MAX_MS) {
+        // A soft sound right after speech (a quiet word ending, a trailing "s") still counts as
+        // talking, so the quiet time starts when the words really stop. As in the Silero voice
+        // detector, soft sounds never stop a quiet spell that has begun, and here they hold a turn
+        // open for a third of a second at most, so steady background noise cannot keep it going.
+        softMs += CHUNK_MS;
     } else {
         silentMs += CHUNK_MS;
         if (EARLY_STT && !paused && silentMs >= PAUSE_MS && voicedChunks >= MIN_VOICED_CHUNKS) {
-            wsSend('pause');
+            pauseTag++;
+            early = null;
+            wsSend('pause ' + pauseTag);
             paused = true;
         }
-        if (silentMs >= SILENCE_MS) {
+        if (turnIsOver()) {
             endTurn();
             return;
         }
     }
     if (turnMs >= MAX_TURN_MS) endTurn();
+}
+
+// Whether the quiet so far ends the turn, judged by the early text of this pause when there is one.
+function turnIsOver() {
+    if (silentMs < PAUSE_MS) return false;
+    if (!paused) return silentMs >= SILENCE_MS;            // no early text asked for
+    if (!early) return silentMs >= SILENCE_MS + EARLY_WAIT_MS;   // the early text is on its way
+    if (early.failed) return silentMs >= SILENCE_MS;
+    const sense = turnSense(early.text);
+    if (sense === 'done') return true;
+    return silentMs >= (sense === 'more' ? HOLD_MS : SILENCE_MS);
+}
+
+// Words people rarely stop on for good: after them they are thinking, or about to go on.
+const GOING_ON = new Set(('and but or because cause cos if unless whether although until than as ' +
+    'the a an my your our their its every some ' +
+    'to of for with from into onto at about like ' +
+    "um umm uh uhh uhm er erm hmm mm i'm i'll i've i'd it's there's we're you're they're just very").split(' '));
+const SO_DONE = new Set(['think', 'hope', 'guess', 'believe', 'suppose', 'said', 'say', 'told', 'do', 'did',
+    'does', 'if', 'even', 'not', 'is', "isn't", 'be']);
+const SUBJECTS = new Set(['i', 'he', 'she', 'we', 'they']);
+// ...unless the word before makes it the end of a question or comparison ("can I", "than she")
+const SUBJECT_DONE = new Set(['do', 'did', 'does', 'am', 'is', 'are', 'was', 'were', 'can', 'could', 'will',
+    'would', 'should', 'shall', 'may', 'might', 'must', 'have', 'has', 'had', 'than', 'as', 'me']);
+const GOING_ON_CJK = ['然后', '然後', '就是', '那个', '那個', '这个', '這個', '因为', '因為', '所以', '但是', '而且',
+    '还有', '還有', '如果', '同埋', '跟住', '但係', '呃'];
+const SENTENCE_END = '.!?。！？';
+const GOES_ON_MARK = ',;:-–—…，、；：';
+const CLOSING = '"\'”’)]）】」』';
+
+// 'done' when the text ends a sentence, 'more' when it stops mid-sentence, otherwise 'unsure'.
+// (Speech-to-text writes no full stop on speech cut off mid-sentence, and usually one or a
+// question mark on finished sentences; questions get theirs reliably.)
+function turnSense(text) {
+    let t = (text || '').trim();
+    while (t && CLOSING.includes(t[t.length - 1])) t = t.slice(0, -1).trimEnd();
+    if (!t) return 'unsure';
+    if (t.endsWith('...') || t.endsWith('..')) return 'more';
+    const mark = t[t.length - 1];
+    if (SENTENCE_END.includes(mark)) return 'done';
+    if (GOES_ON_MARK.includes(mark)) return 'more';
+    for (const cue of GOING_ON_CJK) if (t.endsWith(cue)) return 'more';
+    if (t.endsWith('嗯') && t.length > 1) return 'more';   // alone it means "yes"
+    const words = t.toLowerCase().replace(/[’‘]/g, "'").match(/[\p{L}\p{N}']+/gu) || [];
+    const last = words[words.length - 1] || '';
+    const before = words[words.length - 2] || '';
+    let goesOn = GOING_ON.has(last);
+    if (last === 'so') goesOn = !SO_DONE.has(before);
+    else if (last === 'then') goesOn = before === 'and' || before === 'but' || before === 'so';
+    else if (last === 'mean') goesOn = before === 'i';
+    else if (SUBJECTS.has(last)) goesOn = !SUBJECT_DONE.has(before);
+    return goesOn ? 'more' : 'unsure';
 }
 
 function endTurn() {
@@ -367,6 +449,18 @@ function onTranscript(event) {
             if (data.error) showNotice('Speech recognition did not answer. Please try again.');
             setState(micOn && isVoiceMode ? 'listening' : 'idle');
         }
+        return;
+    }
+    if (data.early !== undefined && data.early !== null) {
+        // The early text of a pause (empty when nothing was heard). Only the current pause counts:
+        // if they went on talking, a newer pause will ask again.
+        if (state !== 'recording' || !paused || String(data.early) !== String(pauseTag)) {
+            if (data.text && awaitingTranscript) showUserText(data.text, true);
+            return;
+        }
+        early = { text: data.text || '', failed: !!data.failed };
+        if (early.text) showUserText(early.text, true);
+        if (turnIsOver()) endTurn();
         return;
     }
     if (!data.text) return;
